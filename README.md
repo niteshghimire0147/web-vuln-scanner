@@ -833,6 +833,7 @@ not independent proof of exploitability.
 |---|---|---|
 | False positives | The CLI called the FP filter without response bodies, so it never validated SQLi/XSS findings in a real scan | Active modules attach response context (`ScannerBase.attach_response_context`); the FP stage runs after collection and labels SQLi/XSS findings `confirmed` / `suspected` from the response body — candidates it cannot confirm are downgraded, never silently dropped |
 | Verification | Findings had no confidence signal | Every finding carries `verification_status` (`confirmed`/`suspected`/`unverified`) + reason, surfaced in all reporters and the summary |
+| Attack chains | Chains fired on finding-name keywords alone | Rules can require evidence predicates (field/regex/negation) and `confirmed` steps; chains without matching evidence are not emitted, and each emitted chain carries an `evidence` explanation. Predicate-less rules are unchanged |
 
 ## Known Limitations
 

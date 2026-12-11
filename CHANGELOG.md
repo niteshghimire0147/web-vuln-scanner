@@ -23,6 +23,14 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   classification is unchanged (these findings remain `unverified`; capture enables Phase 4 predicates and
   richer reports). Findings built from derived strings (AI prompt replies, decoded JWTs) have no response
   object and are left as-is.
+- **Phase 4 — evidence-based attack-chain correlation.** `core/attack_chain.py` adds
+  `EvidencePredicate` (field, substring/regex match, case sensitivity, negation) and two `ChainRule`
+  fields: `step_predicates` (per-step evidence conditions) and `require_confirmed_steps` (steps whose
+  finding must be `verification_status == "confirmed"`). A positive predicate is never satisfied by
+  missing evidence; negated predicates require absence. Emitted chains gain an additive `evidence`
+  explanation (title/url/verification_status per contributing finding). Rules without predicates behave
+  exactly as before. The SSRF→cloud-metadata rule now requires real metadata content in the captured
+  body, and the SQLi→auth-bypass rule requires a confirmed SQLi step.
 
 ### Fixed
 - **CVSS scoring and attack-chain correlation now run.** `main.py` passes all findings through

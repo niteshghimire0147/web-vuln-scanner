@@ -49,6 +49,33 @@ def keyword_in(keyword: str, text: str) -> bool:
     return _kw_pattern(keyword).search(text) is not None
 
 
+# ── Evidence predicates (Phase 4) ───────────────────────────────────────────────
+
+@dataclass(frozen=True)
+class EvidencePredicate:
+    """
+    A condition on a single finding field, used to require that a chain step is
+    backed by actual recorded evidence rather than only a keyword match.
+
+    field:          finding key to read (e.g. "response_body_excerpt", "evidence",
+                    "verification_reason", "title").
+    match:          substring (default) or regular expression to look for.
+    regex:          treat ``match`` as a regular expression.
+    case_sensitive: match case-sensitively (default: insensitive).
+    negate:         invert the result (the pattern must be ABSENT).
+
+    Semantics: a *positive* predicate (negate=False) is satisfied only when the
+    field is present and matches — missing evidence never satisfies it. A
+    *negated* predicate is satisfied when the pattern is absent (including when
+    the field is absent), since that is exactly what "must not be present" means.
+    """
+    field:          str
+    match:          str
+    regex:          bool = False
+    case_sensitive: bool = False
+    negate:         bool = False
+
+
 # ── Rule definition ────────────────────────────────────────────────────────────
 
 @dataclass
@@ -73,6 +100,14 @@ class ChainRule:
         extra_check:    Optional callable(findings_list) → bool for
                         complex matching logic that cannot be expressed
                         as simple keyword matching.
+        step_predicates: Optional per-step evidence predicates. Element i is a
+                        tuple of EvidencePredicate that the finding chosen for
+                        must_match[i] must ALL satisfy. An empty tuple (the
+                        default) means that step has no predicate — so existing
+                        rules keep their exact behaviour (backward compatible).
+        require_confirmed_steps: indices of must_match steps whose finding must
+                        have verification_status == "confirmed". Suspected or
+                        unverified findings are rejected for those steps.
     """
     name:           str
     description:    str
@@ -84,6 +119,8 @@ class ChainRule:
     mitre_refs:     list[str]                  = field(default_factory=list)
     recommendation: str                        = ""
     extra_check:    Optional[Callable]         = field(default=None, repr=False)
+    step_predicates: tuple                     = ()
+    require_confirmed_steps: tuple             = ()
 
 
 # ── Rule registry (extensible — append to add new rules) ──────────────────────
@@ -152,6 +189,17 @@ CHAIN_RULES: list[ChainRule] = [
             "the network layer. Require IMDSv2 (token-based) on AWS. Validate "
             "and allowlist all user-supplied URLs."
         ),
+        # Phase 4: the metadata step must carry actual cloud-metadata content
+        # in the captured response, not merely a matching keyword.
+        step_predicates=(
+            (),  # step 0 (SSRF) — keyword match is sufficient
+            (EvidencePredicate(
+                field="response_body_excerpt",
+                match=(r"AccessKeyId|SecretAccessKey|ami-id|instance-id|"
+                       r"securityCredentials|computeMetadata|"
+                       r"metadata\.google\.internal"),
+                regex=True),),
+        ),
     ),
 
     ChainRule(
@@ -173,6 +221,9 @@ CHAIN_RULES: list[ChainRule] = [
             "Implement account lockout and MFA on all authentication endpoints. "
             "Apply input validation as a defence-in-depth measure."
         ),
+        # Phase 4: only emit this critical chain when the SQLi step is a
+        # verification_status == "confirmed" finding (reject suspected).
+        require_confirmed_steps=(0,),
     ),
 
     ChainRule(
@@ -365,9 +416,22 @@ class AttackChainEngine:
                     "owasp_refs":       rule.owasp_refs,
                     "mitre_refs":       rule.mitre_refs,
                     "recommendation":   rule.recommendation,
+                    "evidence":         self._explain(rule, matched_findings),
                 })
 
         return chains
+
+    @staticmethod
+    def _explain(rule: "ChainRule", matched: list[dict]) -> list[dict]:
+        """Build a concise, serialisable explanation of why a chain fired."""
+        explanation = []
+        for f in matched:
+            explanation.append({
+                "title":               f.get("title") or f.get("type", ""),
+                "url":                 f.get("url") or f.get("endpoint", ""),
+                "verification_status": f.get("verification_status", "unverified"),
+            })
+        return explanation
 
     # ── Internal helpers ──────────────────────────────────────────────────
 
@@ -399,13 +463,28 @@ class AttackChainEngine:
             if any(keyword_in(veto_kw, t) for t in texts):
                 return []
 
-        # Candidate findings (by index) for each step of the chain
+        # Candidate findings (by index) for each step of the chain. A candidate
+        # must match the step's keywords AND (Phase 4) satisfy that step's
+        # evidence predicates and any confirmed-status requirement.
         candidates: list[list[int]] = []
-        for kw_set in rule.must_match:
-            idx = [
-                i for i, t in enumerate(texts)
-                if any(keyword_in(kw, t) for kw in kw_set)
-            ]
+        for step_idx, kw_set in enumerate(rule.must_match):
+            step_preds = (rule.step_predicates[step_idx]
+                          if step_idx < len(rule.step_predicates) else ())
+            require_confirmed = step_idx in rule.require_confirmed_steps
+
+            idx = []
+            for i, t in enumerate(texts):
+                if not any(keyword_in(kw, t) for kw in kw_set):
+                    continue
+                finding = findings[i]
+                if require_confirmed and \
+                        finding.get("verification_status") != "confirmed":
+                    continue
+                if step_preds and not all(
+                        self._predicate_ok(p, finding) for p in step_preds):
+                    continue
+                idx.append(i)
+
             if not idx:
                 return []
             candidates.append(idx)
@@ -415,6 +494,24 @@ class AttackChainEngine:
 
         contributing_idx = sorted({i for idx in candidates for i in idx})
         return [findings[i] for i in contributing_idx]
+
+    @staticmethod
+    def _predicate_ok(pred: "EvidencePredicate", finding: dict) -> bool:
+        """True if *finding* satisfies the evidence predicate (see EvidencePredicate)."""
+        raw = finding.get(pred.field, "")
+        text = "" if raw is None else str(raw)
+        if pred.regex:
+            flags = 0 if pred.case_sensitive else re.IGNORECASE
+            try:
+                matched = re.search(pred.match, text, flags) is not None
+            except re.error:
+                matched = False
+        else:
+            if pred.case_sensitive:
+                matched = pred.match in text
+            else:
+                matched = pred.match.lower() in text.lower()
+        return (not matched) if pred.negate else matched
 
     @staticmethod
     def _distinct_assignment(candidates: list[list[int]]) -> bool:
