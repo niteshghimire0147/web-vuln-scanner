@@ -70,6 +70,9 @@ class SarifReporter:
                 "owasp": f.get("owasp_id", ""),
                 "cwe": f.get("cwe_id", ""),
                 "module": f.get("module", ""),
+                # Canonical identity, so a re-import can match the native finding.
+                "type": str(f.get("type") or f.get("title", "")),
+                "parameter": f.get("parameter", ""),
             }
             cvss = f.get("cvss") or {}
             if cvss:

@@ -493,6 +493,11 @@ Options:
   --json            Also save a JSON report  (output/<name>.json)
   --markdown        Also save a Markdown report (output/<name>.md)
   --sarif           Also save a SARIF 2.1.0 report (output/<name>.sarif)
+  --import-report   Merge findings from an external report (SARIF/native JSON); repeatable
+  --delta           Compare with the previous completed run (no extra requests)
+  --automation      Run a declarative automation profile (YAML, data-only)
+  --schedule        With --automation: interval (15m/1h/24h); needs --schedule-max-runs
+  --schedule-max-runs  Mandatory hard cap on scheduled runs
   -w, --wordlist    Custom payload: file path, folder, or literal string
   --fail-on         Exit code 1 threshold: critical / high / medium / none (default: high)
   -v, --verbose     Enable verbose progress output
@@ -841,6 +846,72 @@ A `verification_reason` accompanies every finding. Reports show the status
 `Confirmed N · Suspected M · Unverified K`. A verification status is the
 scanner's confidence in its **own** evidence; it is not a severity rating and
 not independent proof of exploitability.
+
+## Automation, Delta & Report Ingestion
+
+AWPTF has a native, bounded automation framework (no external scheduler or
+scanner dependency) plus standardized report ingestion.
+
+**Automation profiles** (`--automation profile.yaml`) are **declarative data
+only** — parsed with `yaml.safe_load`, every value validated, and any
+execution-shaped key (`on_complete`, `command`, `webhook`, `hook`, `exec`, …) is
+rejected. A profile cannot run a shell command, call a webhook, or execute code.
+
+```yaml
+profile:
+  name: authorized-lab-assessment
+  target: https://lab.example.test
+  authorization:
+    explicitly_authorized: true        # required; runs are refused without it
+    scope: [https://lab.example.test]  # target must fall inside scope
+  execution:
+    modules: [headers, xss, sqli]      # validated against the real registry
+    threads: 4                         # bounded (1–16)
+    delay: 1.0                         # bounded (0–60s)
+    max_pages: 100                     # bounded (1–10000)
+    fail_on: high
+  reporting:
+    formats: [html, json, sarif]
+```
+
+**Scheduling** is opt-in and always bounded: `--schedule <15m|1h|24h>` requires
+`--schedule-max-runs <N>` (mandatory, hard-capped in code). Single execution is
+the default. Authorization/scope are re-checked every run — no retargeting —
+and the schedule stops cleanly on cancellation or a configuration failure.
+
+**State ledger** (`output/.automation/state.json`) records, per
+(profile, normalized target): run/completion timestamps, last exit code,
+execution count, previous/last report references, and findings/verification
+summaries. Writes are atomic; a corrupt ledger is backed up and recovered; only
+output-relative report paths are stored (no absolute paths, no secrets).
+
+**Delta** (`--delta`) compares the current run with the previous completed run
+for the same target/profile using the stored report — **no extra target
+requests** — and reports new / resolved / unchanged / severity-changed /
+verification-changed findings. Output ordering is deterministic, so a repeat run
+on unchanged input yields zero new findings.
+
+**External report ingestion** (`--import-report <path>`, repeatable) merges
+findings from **SARIF 2.1.0** or **AWPTF native JSON** into the same pipeline.
+Imported findings are normalised and always marked `source="imported"` and
+`verification_status="suspected"` (the original status is kept in
+`imported_verification_status`); an external report can **never** make a finding
+`confirmed` on its own, and the import reason records only the file's basename.
+Deduplication fingerprint is `(type, normalized_url, parameter)`; provenance is
+tracked in a **sorted** `sources` list (e.g. `["imported", "native"]`). Imports
+are **idempotent** — re-importing the same report does not inflate occurrence
+counts — while genuine repeated native observations still increment
+`occurrences`. When an import matches a native finding, native evidence wins and
+the import only adds provenance.
+
+**Exit codes:** `0` = no findings at/above the `fail_on` threshold; `1` =
+findings at/above it; `2` = authorization/configuration failure (e.g. a rejected
+profile, `--schedule` without `--schedule-max-runs`, or a malformed imported
+report). In bounded scheduling, the worst exit code across runs is returned.
+
+> SARIF ingestion validates against the same **structural subset** documented
+> for the SARIF reporter; full official-schema validation stays pending until
+> the official schema file is vendored.
 
 ## Optional LLM Finding Verification (bring-your-own provider)
 

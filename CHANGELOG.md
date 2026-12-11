@@ -91,6 +91,30 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   (`tests/test_phase6_sarif.py::test_sarif_validates_against_official_schema`) that runs once
   `tests/fixtures/sarif-2.1.0.official.schema.json` is present. Until then, validation is against the
   **structural subset** only — this limitation stays explicit.
+- **Phase 7 — native automation & external report ingestion.** New `automation/` package
+  (`profile_loader`, `state`, `runner`, `scheduler`, `execution_history`) and `ingest/` package
+  (`validation`, `normalization`, `sarif_importer`, `native_json_importer`, `external_import`), plus
+  `core/delta.py`. CLI: `--automation`, `--schedule`, `--schedule-max-runs`, `--delta`,
+  `--import-report` (repeatable). All additive; default CLI behaviour unchanged.
+  - **Automation profiles** are declarative data only (`yaml.safe_load`, every value validated, any
+    execution-shaped key such as `on_complete`/`command`/`webhook` rejected). Require explicit
+    authorization and in-scope target; modules validated against the real registry; thread/delay/page
+    limits bounded.
+  - **Scheduling** is opt-in and bounded — `--schedule` requires `--schedule-max-runs` (hard-capped in
+    code); scope re-checked each run; clean cancellation; stops on config failure.
+  - **State ledger** `output/.automation/state.json`: atomic writes, corrupt-file recovery, relative
+    report refs only (no absolute paths/secrets), per (profile, normalized target).
+  - **Delta** (`--delta`) diffs against the previous completed run from the ledger with no extra target
+    requests; deterministic ordering; new/resolved/unchanged/severity-changed/verification-changed.
+  - **Ingestion** (`--import-report`) accepts SARIF 2.1.0 and AWPTF native JSON; imported findings →
+    `source=imported`, `verification_status=suspected` (never auto-confirmed), basename-only provenance.
+    Dedup fingerprint `(type, normalized_url, parameter)` with a **sorted** `sources` list; imports are
+    idempotent (no occurrence inflation) while native repeats still increment `occurrences`; native
+    evidence wins on merge. SARIF export now carries canonical `type`/`parameter` in properties so a
+    re-import matches its native finding.
+  - **Exit codes** 0/1/2 (2 = authorization/config/import failure); scheduling returns the worst code.
+  - +62 tests (suite 306 → 368, 1 skipped). SARIF ingestion uses the documented structural subset
+    until the official schema is vendored.
 
 ### Fixed
 - **CVSS scoring and attack-chain correlation now run.** `main.py` passes all findings through

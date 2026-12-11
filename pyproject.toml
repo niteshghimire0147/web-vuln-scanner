@@ -44,7 +44,7 @@ web-vuln-scanner = "main:main"
 py-modules = ["main"]
 
 [tool.setuptools.packages.find]
-include = ["core*", "modules*", "reporter*", "utils*"]
+include = ["core*", "modules*", "reporter*", "utils*", "ingest*", "automation*"]
 
 # ── Tooling ────────────────────────────────────────────────────────────────
 

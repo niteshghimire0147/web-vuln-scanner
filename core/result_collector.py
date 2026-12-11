@@ -130,35 +130,62 @@ class ResultCollector:
         self._findings:    dict[str, dict]          = {}   # fp → finding
         self._by_severity: dict[str, list[str]]     = {}   # severity → [fp]
         self._by_module:   dict[str, list[str]]     = {}   # module → [fp]
+        self._seen_imports: set                     = set()  # import idempotency
 
     # ── Ingestion ──────────────────────────────────────────────────────────
 
-    def add(self, raw: dict, module: str = "") -> bool:
+    def add(self, raw: dict, module: str = "", source: str = None) -> bool:
         """
         Normalise, deduplicate, and store a finding.
-        Returns True if the finding was new, False if duplicate.
+        Returns True if the finding was newly stored, False otherwise
+        (a duplicate merged in, or an already-ingested import skipped).
+
+        Provenance (Phase 7): each finding carries a ``sources`` list, always
+        sorted so JSON output is deterministic. A native repeat still bumps
+        ``occurrences`` and a higher-severity native repeat still replaces the
+        stored finding. An *imported* record (carrying ``_import_id``) is
+        idempotent — re-importing the same report is a no-op — and when it
+        matches an existing finding it only unions provenance into ``sources``;
+        it never bumps ``occurrences`` and never overrides native evidence.
         """
-        finding            = _normalise(raw)
-        finding["module"]  = module or finding.get("module", "")
-        fp                 = _fingerprint(finding)
-        finding["fp"]      = fp
-        finding["occurrences"] = 1
+        src       = source or raw.get("source") or "native"
+        import_id = raw.get("_import_id")
+        is_import = import_id is not None
 
         with self._lock:
+            if is_import and import_id in self._seen_imports:
+                return False                         # idempotent re-import
+            if is_import:
+                self._seen_imports.add(import_id)
+
+            finding            = _normalise(raw)
+            finding["module"]  = module or finding.get("module", "")
+            finding["source"]  = src
+            fp                 = _fingerprint(finding)
+            finding["fp"]      = fp
+
             existing = self._findings.get(fp)
             if existing is not None:
-                existing["occurrences"] = existing.get("occurrences", 1) + 1
-                # Keep the most severe report of the same issue.
-                if SEVERITY_ORDER.get(finding["severity"], 0) >                         SEVERITY_ORDER.get(existing["severity"], 0):
-                    finding["occurrences"] = existing["occurrences"]
-                    self._remove_index(existing)
-                    score_finding(finding)
-                    self._store(fp, finding)
+                merged = sorted(
+                    set(existing.get("sources", [existing.get("source", "native")])) | {src}
+                )
+                existing["sources"] = merged
+                if not is_import:
+                    existing["occurrences"] = existing.get("occurrences", 1) + 1
+                    if SEVERITY_ORDER.get(finding["severity"], 0) > SEVERITY_ORDER.get(existing["severity"], 0):
+                        finding["occurrences"] = existing["occurrences"]
+                        finding["sources"] = merged
+                        self._remove_index(existing)
+                        score_finding(finding)
+                        self._store(fp, finding)
                 return False
 
+            finding["occurrences"] = 1
+            finding["sources"] = [src]
             score_finding(finding)
             self._store(fp, finding)
             return True
+
 
     def _store(self, fp: str, finding: dict) -> None:
         """Insert a finding and index it (caller holds the lock)."""

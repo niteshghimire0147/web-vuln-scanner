@@ -16,6 +16,7 @@ Usage:
 """
 import sys
 import os
+import json
 import time
 import argparse
 from datetime import datetime
@@ -46,6 +47,13 @@ from core.attack_chain     import AttackChainEngine
 from core.scanner_engine   import run_jobs, JobResult
 from core.verification     import apply_verification_defaults, verification_counts
 from core.llm_verifier      import LLMVerifyConfig, LLMVerifier
+from core.delta             import compute_delta
+from ingest                 import import_reports, ReportIngestError
+from automation             import (load_profile, AutomationRunner, ScanOutcome,
+                                    run_schedule, ProfileError, ScheduleError,
+                                    normalize_target)
+from automation             import state as _auto_state
+from automation.execution_history import worst_exit_code
 
 log = get_logger(__name__)
 
@@ -222,7 +230,7 @@ def _print_summary(findings: list, elapsed: float) -> None:
     print(file=sys.stderr)
 
 
-def run_scan(args: argparse.Namespace) -> int:
+def run_scan(args: argparse.Namespace, collect: bool = False):
     print(BANNER, file=sys.stderr)
     log.info("Target : %s", args.url)
     log.info("Modules: %s", ", ".join(args.modules))
@@ -358,6 +366,21 @@ def run_scan(args: argparse.Namespace) -> int:
     # Attach MITRE ATT&CK context
     attach_mitre(all_findings)
 
+    # External report ingestion (Phase 7): merge imported findings so they go
+    # through the same dedup / verification / chain pipeline. Imported findings
+    # are already source="imported", verification_status="suspected".
+    ingest_error = False
+    import_paths = getattr(args, "import_report", None) or []
+    if import_paths:
+        try:
+            imported = import_reports(import_paths)
+            all_findings.extend(imported)
+            print(f"  {C_CYAN}Imported       : {len(imported)} finding(s) from "
+                  f"{len(import_paths)} report(s){C_RESET}", file=sys.stderr)
+        except ReportIngestError as exc:
+            ingest_error = True
+            log.error("report ingestion failed: %s", exc)
+
     # Collection (dedup + CVSS) → false-positive verification → attack chains.
     # The FP stage runs inside post_process, after collection and before
     # correlation, so it consumes the response context attached by the modules.
@@ -399,14 +422,92 @@ def run_scan(args: argparse.Namespace) -> int:
     summary["module_stats"]  = module_stats
     summary["module_errors"] = module_errors
     summary["raw_findings"]  = raw_count
+
+    # Delta vs the previous completed run for this profile+target (Phase 7).
+    # Uses only the stored previous findings — no extra target requests.
+    base = _compute_base(args)
+    delta = None
+    if getattr(args, "delta", False):
+        args.json = True            # ensure a JSON reference exists for next time
+        delta = _compute_delta(args, all_findings)
+        dc = delta["counts"]
+        print(f"  {C_BOLD}Delta{C_RESET}          : "
+              f"New {dc['new']} · Resolved {dc['resolved']} · Unchanged {dc['unchanged']} · "
+              f"Sev-changed {dc['severity_changed']} · Verif-changed {dc['verification_changed']}",
+              file=sys.stderr)
+        summary["delta_counts"] = dc
+
     if module_errors:
         print(f"  {C_RED}Module errors  : {len(module_errors)} "
               f"({', '.join(module_errors)}){C_RESET}", file=sys.stderr)
-    _write_output(all_findings, args, chains=chains, summary=summary)
+    _write_output(all_findings, args, chains=chains, summary=summary, delta=delta, base=base)
 
     fail_on   = getattr(args, "fail_on", "high")
     fail_sevs = _FAIL_SEVERITIES.get(fail_on, {"CRITICAL", "HIGH"})
-    return 1 if any(f.get("severity") in fail_sevs for f in all_findings) else 0
+    if ingest_error:
+        exit_code = 2                                   # malformed import = config failure
+    elif any(f.get("severity") in fail_sevs for f in all_findings):
+        exit_code = 1
+    else:
+        exit_code = 0
+
+    # Record this run in the automation ledger when delta/automation is in play.
+    if getattr(args, "delta", False) or getattr(args, "_automation", False):
+        _record_ledger(args, base, summary, exit_code)
+
+    if collect:
+        return {"exit_code": exit_code, "base": base, "findings": all_findings,
+                "summary": summary, "chains": chains, "delta": delta}
+    return exit_code
+
+
+# ── Automation / delta ledger helpers (Phase 7) ──────────────────────────────
+
+def _output_dir() -> str:
+    return os.path.join(os.path.dirname(os.path.abspath(__file__)), "output")
+
+
+def _ledger_key(args: argparse.Namespace) -> str:
+    profile = getattr(args, "_profile_name", None) or "cli"
+    return f"{profile}::{normalize_target(args.url)}"
+
+
+def _compute_delta(args: argparse.Namespace, findings: list) -> dict:
+    out_dir = _output_dir()
+    state_file = _auto_state.state_path(out_dir)
+    st = _auto_state.load_state(state_file)
+    prev_ref = _auto_state.previous_report_ref(st, _ledger_key(args))
+    previous: list = []
+    if prev_ref:
+        prev_path = os.path.join(out_dir, prev_ref)
+        try:
+            with open(prev_path, encoding="utf-8") as fh:
+                previous = json.load(fh).get("findings", [])
+        except (OSError, json.JSONDecodeError):
+            previous = []
+    return compute_delta(findings, previous)
+
+
+def _record_ledger(args: argparse.Namespace, base: str, summary: dict,
+                   exit_code: int) -> None:
+    out_dir = _output_dir()
+    state_file = _auto_state.state_path(out_dir)
+    st = _auto_state.load_state(state_file)
+    json_path = f"{base}.json"
+    try:
+        report_ref = os.path.relpath(json_path, out_dir)
+    except ValueError:
+        report_ref = os.path.basename(json_path)
+    now = _auto_state.now_iso()
+    _auto_state.record_run(
+        st, _ledger_key(args),
+        profile=getattr(args, "_profile_name", None) or "cli",
+        target=args.url, started=now, completed=now,
+        exit_code=exit_code, report_ref=report_ref,
+        findings_summary=summary.get("severity_counts", {}),
+        verification_summary=summary.get("verification_counts", {}),
+    )
+    _auto_state.save_state(state_file, st)
 
 
 def _default_output_base(target_url: str) -> str:
@@ -437,14 +538,21 @@ def _resolve_output_base(raw: str) -> str:
     return str(out_dir / p)
 
 
+def _compute_base(args: argparse.Namespace) -> str:
+    return (_resolve_output_base(args.output) if args.output
+            else _default_output_base(args.url))
+
+
 def _write_output(
     findings: list,
     args: argparse.Namespace,
     chains: Optional[list] = None,
     summary: Optional[dict] = None,
+    delta: Optional[dict] = None,
+    base: Optional[str] = None,
 ) -> None:
     from reporter import JsonReporter, HtmlReporter, MarkdownReporter, SarifReporter
-    base = _resolve_output_base(args.output) if args.output else _default_output_base(args.url)
+    base = base or _compute_base(args)
     data = {
         "target":          args.url,
         "modules":         args.modules,
@@ -455,6 +563,8 @@ def _write_output(
         "attack_chains":   chains or [],
         "findings":        findings,
     }
+    if delta is not None:
+        data["delta"] = delta
     # HTML is always generated
     path = HtmlReporter().save(data, f"{base}.html")
     log.info("%s[+] HTML  : %s%s", C_GREEN, path, C_RESET)
@@ -501,8 +611,8 @@ Examples:
   python main.py --url http://target.com --proxy http://127.0.0.1:8080
         """
     )
-    parser.add_argument("--url", "-u", required=True,
-                        help="Target URL")
+    parser.add_argument("--url", "-u", required=False,
+                        help="Target URL (required unless --automation is used)")
     parser.add_argument("--modules", default="all",
                         help=f"Comma-separated modules. Options: {','.join(ALL_MODULES)}")
     parser.add_argument("--depth", type=int, default=2,
@@ -564,6 +674,31 @@ Examples:
         default=False,
         help="Also save a SARIF 2.1.0 report (output/<name>.sarif) for GitHub Code Scanning / IDEs.",
     )
+    parser.add_argument(
+        "--import-report", action="append", default=None, dest="import_report",
+        metavar="PATH",
+        help=("Merge findings from an external report (SARIF 2.1.0 or AWPTF native JSON). "
+              "Repeatable. Imported findings are marked source=imported / suspected and are "
+              "never auto-confirmed."),
+    )
+    parser.add_argument(
+        "--delta", action="store_true", default=False,
+        help=("Compare this run against the previous completed run for the same target/profile "
+              "(uses the automation state ledger; makes no extra target requests)."),
+    )
+    parser.add_argument(
+        "--automation", metavar="PROFILE.yaml", default=None,
+        help="Run a declarative automation profile (data-only; explicit authorization + scope).",
+    )
+    parser.add_argument(
+        "--schedule", metavar="INTERVAL", default=None,
+        help="With --automation: run on an interval (e.g. 15m, 1h, 24h). Requires --schedule-max-runs.",
+    )
+    parser.add_argument(
+        "--schedule-max-runs", type=int, default=None, dest="schedule_max_runs",
+        metavar="N",
+        help="Mandatory hard cap on scheduled runs when --schedule is used.",
+    )
     parser.add_argument("-v", "--verbose", action="store_true",
                         help="Verbose output")
     parser.add_argument("--fail-on",
@@ -597,6 +732,18 @@ def main() -> int:
     args   = parser.parse_args()
     configure_root(verbose=args.verbose)
 
+    if args.insecure:
+        import urllib3
+        urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
+        log.warning("TLS certificate verification is DISABLED (--insecure)")
+
+    # Automation mode: the profile supplies the target/modules/etc.
+    if args.automation:
+        return run_automation(args)
+
+    if not args.url:
+        parser.error("--url is required (unless --automation is used)")
+
     if args.modules.lower() == "all":
         args.modules = list(ALL_MODULES)
     else:
@@ -606,11 +753,65 @@ def main() -> int:
             log.error("Unknown modules: %s. Valid: %s", invalid, ALL_MODULES)
             return 1
 
-    if args.insecure:
-        import urllib3
-        urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
-        log.warning("TLS certificate verification is DISABLED (--insecure)")
     return run_scan(args)
+
+
+def _profile_scan_fn(args: argparse.Namespace):
+    """Build a scan function that runs one profile through the real pipeline."""
+    def scan_fn(profile) -> ScanOutcome:
+        ns = argparse.Namespace(**vars(args))
+        sa = profile.scan_args()
+        ns.url = sa["url"]
+        ns.modules = sa["modules"]
+        ns.threads = sa["threads"]
+        ns.delay = sa["delay"]
+        ns.max_pages = sa["max_pages"]
+        ns.fail_on = sa["fail_on"]
+        ns.json = sa["json"] or ns.json
+        ns.markdown = sa["markdown"] or ns.markdown
+        ns.sarif = sa["sarif"] or ns.sarif
+        ns.automation = None
+        ns._automation = True
+        ns._profile_name = profile.name
+        res = run_scan(ns, collect=True)
+        return ScanOutcome(exit_code=res["exit_code"], report_ref=res["base"],
+                           findings=res["findings"], summary=res["summary"])
+    return scan_fn
+
+
+def run_automation(args: argparse.Namespace) -> int:
+    """Run a declarative automation profile, optionally on a bounded schedule."""
+    try:
+        profile = load_profile(args.automation, valid_modules=set(ALL_MODULES))
+    except ProfileError as exc:
+        log.error("automation profile rejected: %s", exc)
+        return 2
+
+    out_dir = _output_dir()
+    state_file = _auto_state.state_path(out_dir)
+    runner = AutomationRunner(profile, _profile_scan_fn(args), state_file, logger=log)
+
+    log.info("Automation profile: %s  target: %s", profile.name, profile.target)
+
+    if args.schedule is not None:
+        if args.schedule_max_runs is None:
+            log.error("--schedule requires --schedule-max-runs")
+            return 2
+        try:
+            outcomes = run_schedule(runner, args.schedule, args.schedule_max_runs, logger=log)
+        except ScheduleError as exc:
+            log.error("invalid schedule: %s", exc)
+            return 2
+        if not outcomes:
+            return 2
+        return worst_exit_code([o.exit_code for o in outcomes])
+
+    try:
+        outcome = runner.run_once()
+    except ProfileError as exc:
+        log.error("automation run refused: %s", exc)
+        return 2
+    return outcome.exit_code
 
 
 if __name__ == "__main__":

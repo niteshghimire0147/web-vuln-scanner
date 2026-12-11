@@ -25,6 +25,8 @@ COPY core/ core/
 COPY modules/ modules/
 COPY reporter/ reporter/
 COPY utils/ utils/
+COPY ingest/ ingest/
+COPY automation/ automation/
 COPY data/ data/
 
 # Run as an unprivileged user

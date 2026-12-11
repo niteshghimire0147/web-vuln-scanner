@@ -75,3 +75,19 @@ This is noted as a Phase 2 feature candidate, not a coverage gap in existing cod
 pip install -r requirements-dev.txt
 pytest --cov                 # coverage config is in pyproject.toml
 ```
+
+## Phase 7 — automation & ingestion test coverage
+
+New suites (mocked / fixtures only, no network):
+
+- `test_phase7_ingest_dedup.py` — SARIF + native JSON import, malformed rejection,
+  suspected/imported invariants, basename-only provenance, sorted `sources`,
+  idempotent re-import, native-occurrence preservation, deterministic serialization.
+- `test_phase7_delta.py` — new/resolved/unchanged/severity/verification deltas,
+  URL-normalised matching, empty-previous, deterministic ordering, repeat-run stability.
+- `test_phase7_automation.py` — profile validation (authz/scope/modules/limits/formats,
+  forbidden execution keys), atomic state ledger + corrupt recovery + no-absolute-paths,
+  runner scope enforcement, bounded scheduler (interval parse, max-runs cap, cancellation,
+  stop-on-config-failure, worst-exit-code).
+- `test_phase7_cli.py` — flag parsing, `--url` optional with `--automation`, bad profile → exit 2,
+  `--schedule` without `--schedule-max-runs` → exit 2.
