@@ -119,6 +119,36 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
     `--delta` reports an `--llm-promote` suspected→confirmed change as `verification_changed` end-to-end
     (stubbed provider, no network); a profile missing `target` is rejected by the validator and exits 2;
     the schedule's returned exit code is the worst across runs, not the last. No behaviour change.
+- **Phase 9 — native rate-limit detection & network management.** New `core/rate_limit_manager.py`,
+  `core/network_monitor.py` and `modules/rate_limit_detector.py`. AWPTF observes the responses the
+  authorized assessment already produces and backs off politely; it is **not** an evasion feature — there
+  is **no IP/MAC/proxy rotation** and no block bypass. A blocked host is recorded, paused and surfaced for
+  an authorized decision.
+  - **Detection (passive, no extra requests):** the detector classifies each already-received response —
+    `429` = confirmed rate-limit; an explicit `Retry-After` = confirmed server-requested restriction;
+    `403` alone = *suspected* blocking (not auto-confirmed); `503` alone = service error (not throttling);
+    connection reset / repeated timeouts = network events, never vulnerabilities.
+  - **Retry-After parsing** supports delay-seconds and HTTP-date (UTC); past dates clamp to 0, invalid
+    values are rejected, and an absurd value is bounded. If a required wait exceeds the configured window
+    the host is **paused** (the restriction is never ignored to resume early).
+  - **Per-host manager:** thread-safe shared state so every concurrent module honours one host's backoff/
+    pause; deterministic bounded exponential backoff; configurable polite delay; auto-pause after repeated
+    blocking; explicit **authorized resume** (never silent); cancellation; a bounded, **redacted** event
+    ledger (no headers/cookies/auth/tokens/bodies ever stored).
+  - **Integration without touching modules:** a session-level guard wraps `session.request`, re-installed
+    on each `clone_session` clone sharing one manager/monitor, so all threads coordinate. `run_jobs`
+    tags events with the owning module.
+  - **Network monitor:** per-host request/latency/timeout/reset/recovery aggregation, kept strictly
+    separate from findings.
+  - **Reporting:** an additive `network` block in JSON; a *Network & Rate-Limit* section in HTML/Markdown
+    (clearly labelled diagnostics, not vulnerabilities); a SARIF run-level `properties.rateLimit` (still
+    validates against the structural schema). Reports without rate-limit activity are unchanged.
+  - **Config** `rate_limit` block (enabled, delay, backoff factor, max backoff/wait/retries/events,
+    respect_retry_after, auto_pause, require_authorized_resume), all bounds-validated; CLI
+    `--rate-limit-delay` / `--rate-limit-max-wait` / `--rate-limit-max-events` (additive; defaults keep
+    existing timing — a clean scan adds no latency and no events). **Deliberately omitted:** `--rotate-ip`,
+    `--rotate-mac`, `--proxy-pool`, `--rotate-on-block` and any identity rotation / block bypass.
+  - +48 tests (suite 373 → 421, 1 skipped). bandit: no high-severity; flake8 E9/F clean.
 
 ### Fixed
 - **CVSS scoring and attack-chain correlation now run.** `main.py` passes all findings through

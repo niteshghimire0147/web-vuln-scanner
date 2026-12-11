@@ -52,6 +52,21 @@ llm_verify:
   promote: false                 # opt-in: let a high-confidence verdict change verification_status
   promote_confidence: 0.7        # minimum confidence for promotion
 
+rate_limit:
+  enabled: true                   # observe server restrictions and back off politely
+  request_delay_seconds: 0.0      # fixed polite delay before each request (0 = off; keeps default timing)
+  initial_delay_seconds: 1        # first backoff step after a rate-limit event
+  backoff_factor: 2               # exponential growth factor
+  maximum_backoff_seconds: 60     # cap for a single backoff step
+  maximum_wait_seconds: 60        # a single required wait beyond this pauses the host instead
+  maximum_retries: 3              # consecutive blocking events before the host is paused
+  maximum_events: 20              # cap on events recorded in the report ledger
+  respect_retry_after: true       # honour a server Retry-After (seconds or HTTP-date)
+  auto_pause: true                # pause a host after repeated blocking
+  require_authorized_resume: true # never resume a paused host without explicit authorization
+  # NOTE: AWPTF never rotates IP/MAC/proxy and never bypasses a block. A blocked host is
+  # recorded, paused and surfaced to the operator for an authorized decision.
+
 output:
   format: "html"
   directory: "output"

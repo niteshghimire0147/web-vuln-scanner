@@ -428,6 +428,13 @@ def clone_session(base: requests.Session) -> requests.Session:
     s.cert = base.cert
     s.auth = base.auth
     s.trust_env = base.trust_env
+    # Phase 9: if the base session is governed by a rate-limit guard, re-install it on
+    # the clone sharing the SAME (manager, monitor, detector) so every concurrent
+    # thread respects one per-host state.
+    guard = getattr(base, "_awptf_guard", None)
+    if guard is not None:
+        from core.rate_limit_manager import guard_session
+        guard_session(s, *guard)
     return s
 
 
@@ -456,12 +463,18 @@ def run_jobs(
 
     def _run(name: str) -> JobResult:
         start = time.monotonic()
+        # Phase 9: record the owning module/scope so rate-limit events can name it,
+        # without any module having to cooperate. Reset afterwards (threads are reused).
+        from core.rate_limit_manager import set_current_scope, reset_current_scope
+        token = set_current_scope(name)
         try:
             findings = jobs[name](clone_session(base_session)) or []
             return JobResult(name, list(findings), "", time.monotonic() - start)
         except Exception as exc:  # isolate module failures
             return JobResult(name, [], f"{type(exc).__name__}: {exc}",
                              time.monotonic() - start)
+        finally:
+            reset_current_scope(token)
 
     workers = max(1, min(int(threads or 1), len(names) or 1))
     with ThreadPoolExecutor(max_workers=workers) as pool:

@@ -81,6 +81,34 @@ class MarkdownReporter:
                 lines.append(f"**Recommendation:** {c.get('recommendation', '')}")
                 lines.append("")
 
+        network = data.get("network") or {}
+        if network:
+            rl = network.get("rate_limit", {})
+            health = network.get("connection_health", {})
+            lines += ["", "## Network & Rate-Limit", ""]
+            lines.append("_Diagnostics only — network events are never vulnerabilities._")
+            lines.append("")
+            lines.append("| Metric | Value |")
+            lines.append("|--------|-------|")
+            lines.append(f"| Rate-limit events | {rl.get('total_events', 0)} "
+                         f"(confirmed {rl.get('confirmed_events', 0)}, "
+                         f"suspected {rl.get('suspected_events', 0)}) |")
+            lines.append(f"| Paused hosts | {', '.join(rl.get('paused_hosts', [])) or 'none'} |")
+            lines.append(f"| Total wait | {rl.get('total_wait_seconds', 0)}s |")
+            lines.append(f"| Requests | {health.get('total_requests', 0)} "
+                         f"(timeouts {health.get('total_timeouts', 0)}, "
+                         f"resets {health.get('total_resets', 0)}) |")
+            events = network.get("events", [])
+            if events:
+                lines += ["", "| Event | Host | Module | Status | Retry-After | Class |",
+                          "|-------|------|--------|--------|-------------|-------|"]
+                for e in events:
+                    lines.append(
+                        f"| {e.get('event_id', '')} | `{e.get('host', '')}` | "
+                        f"{e.get('module', '') or '—'} | {e.get('http_status', '') or '—'} | "
+                        f"{e.get('retry_after_seconds', '') if e.get('retry_after_seconds') is not None else '—'} | "
+                        f"{e.get('classification', '')} |")
+
         lines += ["", f"## Findings ({len(findings)})", ""]
 
         for i, f in enumerate(findings, 1):

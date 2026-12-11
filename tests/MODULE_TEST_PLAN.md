@@ -110,3 +110,31 @@ Three review items, each turned into an explicit regression test (no network):
   `test_schedule_reports_worst_exit_code_not_last` (sequence `[1, 0]` → aggregate 1)
   and `test_run_automation_returns_worst_exit_code` (exercises `main.run_automation`'s
   aggregation, clean final run does not mask an earlier failure).
+
+## Phase 9 — rate-limit detection & network management
+
+All deterministic (injected `sleep_fn`/`clock`); HTTP is mocked with `responses`; no
+live network. 48 tests across five suites:
+
+- `test_phase9_rate_limit.py` — Retry-After parsing (seconds, HTTP-date/UTC, past-date
+  clamp, invalid, excessive→bounded); deterministic bounded backoff; detector classification
+  (429/403/503/200, explicit Retry-After, transport exceptions); the manager — honour
+  Retry-After once, backoff growth, per-host isolation, pause after max-retries, authorized
+  resume, no silent resume, cancel, max-wait→pause (never over-wait), 503≠backoff, 403
+  escalation, **event redaction** (only safe keys), bounded ledger with full count, thread
+  safety, disabled no-op.
+- `test_phase9_network_monitor.py` — latency averaging, timeout/reset counting, recovery
+  flag, deterministic host ordering, thread safety.
+- `test_phase9_integration.py` — the session guard observes real (mocked) requests with
+  **zero extra requests**, records a 429 as confirmed with its Retry-After, applies the
+  polite delay, shares a host **pause across cloned sessions** (threads) and refuses to send,
+  treats timeouts/resets as network events (never findings), and resumes after authorization.
+- `test_phase9_reporting.py` — the `network` block flows into JSON/HTML/Markdown and a SARIF
+  run `properties.rateLimit` that **still validates against the structural schema**; reports
+  without rate-limit activity are unchanged (backward compatible); no secret-shaped keys leak.
+- `test_phase9_cli.py` — flag parsing/defaults; `run_scan` wires the `network` block into the
+  report; disabling `rate_limit` in config removes the block.
+
+**Not covered (out of scope, deliberately absent):** there are no tests for IP/MAC/proxy
+rotation or block-bypass because no such functionality exists — AWPTF records and pauses on a
+block and requires an authorized resume.

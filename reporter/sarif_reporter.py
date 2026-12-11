@@ -103,25 +103,42 @@ class SarifReporter:
                 }]
             results.append(result)
 
+        run: dict[str, Any] = {
+            "tool": {
+                "driver": {
+                    "name": _TOOL_NAME,
+                    "informationUri": "https://owasp.org",
+                    "version": version,
+                    "rules": rules,
+                }
+            },
+            "invocations": [{
+                "executionSuccessful": True,
+                # SARIF endTimeUtc must be a UTC date-time with a trailing Z.
+                "endTimeUtc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            }],
+            "results": results,
+        }
+
+        # Phase 9: carry the rate-limit / network summary as a run-level property bag
+        # (additive; SARIF permits run.properties). Findings are unaffected.
+        network = data.get("network") or {}
+        if network:
+            rl = network.get("rate_limit", {})
+            run["properties"] = {
+                "rateLimit": {
+                    "totalEvents": rl.get("total_events", 0),
+                    "confirmedEvents": rl.get("confirmed_events", 0),
+                    "suspectedEvents": rl.get("suspected_events", 0),
+                    "pausedHosts": rl.get("paused_hosts", []),
+                    "totalWaitSeconds": rl.get("total_wait_seconds", 0),
+                },
+            }
+
         return {
             "version": _SARIF_VERSION,
             "$schema": _SCHEMA_URI,
-            "runs": [{
-                "tool": {
-                    "driver": {
-                        "name": _TOOL_NAME,
-                        "informationUri": "https://owasp.org",
-                        "version": version,
-                        "rules": rules,
-                    }
-                },
-                "invocations": [{
-                    "executionSuccessful": True,
-                    # SARIF endTimeUtc must be a UTC date-time with a trailing Z.
-                    "endTimeUtc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-                }],
-                "results": results,
-            }],
+            "runs": [run],
         }
 
     def save(self, data: dict[str, Any], path: str | Path) -> Path:

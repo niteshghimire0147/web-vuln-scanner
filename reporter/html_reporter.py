@@ -129,6 +129,45 @@ class HtmlReporter:
     {"".join(chain_cards)}
   </section>"""
 
+        # ── Network & rate-limit diagnostics (Phase 9) ─────────────────────
+        network = data.get("network") or {}
+        network_section = ""
+        if network:
+            rl = network.get("rate_limit", {})
+            health = network.get("connection_health", {})
+            event_rows = "".join(
+                f"<tr><td>{_e(e.get('event_id', ''))}</td>"
+                f"<td><code>{_e(e.get('host', ''))}</code></td>"
+                f"<td>{_e(e.get('module', '') or '—')}</td>"
+                f"<td>{_e(e.get('http_status', '') or '—')}</td>"
+                f"<td>{_e(e.get('retry_after_seconds') if e.get('retry_after_seconds') is not None else '—')}</td>"
+                f"<td>{_e(e.get('classification', ''))}</td>"
+                f"<td>{_e(e.get('reason', ''))}</td></tr>"
+                for e in network.get("events", [])
+            )
+            events_table = (
+                f'<table class="net"><thead><tr><th>#</th><th>Host</th><th>Module</th>'
+                f'<th>Status</th><th>Retry-After</th><th>Class</th><th>Reason</th></tr></thead>'
+                f'<tbody>{event_rows}</tbody></table>'
+            ) if event_rows else '<p class="muted">No rate-limit events recorded.</p>'
+            paused = ", ".join(_e(h) for h in rl.get("paused_hosts", [])) or "none"
+            network_section = f"""
+  <section>
+    <h2>Network &amp; Rate-Limit</h2>
+    <p class="muted">Diagnostics only — network events are never vulnerabilities.</p>
+    <div style="margin:8px 0">
+      <span class="badge" style="background:#64748b">{_e(rl.get('total_events', 0))} events</span>
+      <span class="badge" style="background:#dc2626">{_e(rl.get('confirmed_events', 0))} confirmed</span>
+      <span class="badge" style="background:#b45309">{_e(rl.get('suspected_events', 0))} suspected</span>
+      <span class="badge" style="background:#0f172a">paused: {paused}</span>
+      <span class="badge" style="background:#0f172a">wait {_e(rl.get('total_wait_seconds', 0))}s</span>
+    </div>
+    <p class="muted">Requests: {_e(health.get('total_requests', 0))} ·
+      timeouts {_e(health.get('total_timeouts', 0))} ·
+      resets {_e(health.get('total_resets', 0))}</p>
+    {events_table}
+  </section>"""
+
         # ── Findings cards ─────────────────────────────────────────────────
         cards_html = []
         for i, f in enumerate(findings, 1):
@@ -234,6 +273,10 @@ class HtmlReporter:
           font-family:'Fira Code',monospace;font-size:.85em;word-break:break-all}}
     .evidence{{display:block;background:#1e293b;color:#7dd3fc;padding:8px 12px;
                border-radius:4px;white-space:pre-wrap;margin-top:4px}}
+    table.net{{width:100%;border-collapse:collapse;background:#fff;font-size:.85rem;
+               box-shadow:0 1px 3px rgba(0,0,0,.08);border-radius:8px;overflow:hidden}}
+    table.net th,table.net td{{padding:8px 10px;text-align:left;border-bottom:1px solid #e2e8f0}}
+    table.net th{{background:#f8fafc;color:#1e293b}}
     a{{color:#2563eb}}
     footer{{margin-top:32px;color:#94a3b8;font-size:.8rem;text-align:center}}
   </style>
@@ -276,6 +319,7 @@ class HtmlReporter:
     </div>
   </div>
 {chains_section}
+{network_section}
   <section>
     <h2>Findings ({total})</h2>
     {findings_section}

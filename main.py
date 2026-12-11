@@ -48,6 +48,9 @@ from core.scanner_engine   import run_jobs, JobResult
 from core.verification     import apply_verification_defaults, verification_counts
 from core.llm_verifier      import LLMVerifyConfig, LLMVerifier
 from core.delta             import compute_delta
+from core.rate_limit_manager import RateLimitConfig, RateLimitManager, guard_session
+from core.network_monitor    import NetworkMonitor
+from modules.rate_limit_detector import RateLimitDetector
 from ingest                 import import_reports, ReportIngestError
 from automation             import (load_profile, AutomationRunner, ScanOutcome,
                                     run_schedule, ProfileError, ScheduleError,
@@ -230,6 +233,27 @@ def _print_summary(findings: list, elapsed: float) -> None:
     print(file=sys.stderr)
 
 
+def _install_rate_limit(session: requests.Session, args: argparse.Namespace):
+    """Phase 9: attach native rate-limit governance + network monitoring to the scan
+    session. Returns (manager, monitor) or None when disabled. CLI flags override
+    config.yaml. Guarding wraps session.request only — no module is modified and no
+    extra request is ever issued for detection."""
+    cfg = load_config()
+    overrides = {
+        "request_delay_seconds": getattr(args, "rate_limit_delay", None),
+        "maximum_wait_seconds":  getattr(args, "rate_limit_max_wait", None),
+        "maximum_events":        getattr(args, "rate_limit_max_events", None),
+    }
+    rl_cfg = RateLimitConfig.from_config(cfg, overrides)
+    if not rl_cfg.enabled:
+        return None
+    manager  = RateLimitManager(rl_cfg, logger=log)
+    monitor  = NetworkMonitor(logger=log)
+    detector = RateLimitDetector()
+    guard_session(session, manager, monitor, detector)
+    return (manager, monitor)
+
+
 def run_scan(args: argparse.Namespace, collect: bool = False):
     print(BANNER, file=sys.stderr)
     log.info("Target : %s", args.url)
@@ -237,6 +261,7 @@ def run_scan(args: argparse.Namespace, collect: bool = False):
     print(file=sys.stderr)
 
     session      = build_session(args)
+    netctx       = _install_rate_limit(session, args)
     all_findings = []
     start_time   = time.time()
     threads      = max(1, min(int(getattr(args, "threads", 4) or 1), MAX_THREADS))
@@ -437,10 +462,32 @@ def run_scan(args: argparse.Namespace, collect: bool = False):
               file=sys.stderr)
         summary["delta_counts"] = dc
 
+    # Rate-limit / network diagnostics (Phase 9). Separate from findings — a timeout
+    # or a server restriction is never a vulnerability. Timing is runtime diagnostics;
+    # the findings/summary/chains/delta above remain deterministic.
+    network = None
+    if netctx is not None:
+        manager, monitor = netctx
+        rl_summary = manager.summary()
+        network = {
+            "rate_limit":        rl_summary,
+            "events":            manager.events(),
+            "connection_health": monitor.aggregate(),
+        }
+        summary["rate_limit"] = rl_summary
+        if rl_summary["total_events"] or rl_summary["paused_hosts"]:
+            print(f"  {C_BOLD}Rate-limit{C_RESET}     : "
+                  f"{rl_summary['total_events']} event(s) · "
+                  f"{C_RED}confirmed {rl_summary['confirmed_events']}{C_RESET} · "
+                  f"{C_YELLOW}suspected {rl_summary['suspected_events']}{C_RESET} · "
+                  f"paused {len(rl_summary['paused_hosts'])} host(s) · "
+                  f"waited {rl_summary['total_wait_seconds']:.1f}s", file=sys.stderr)
+
     if module_errors:
         print(f"  {C_RED}Module errors  : {len(module_errors)} "
               f"({', '.join(module_errors)}){C_RESET}", file=sys.stderr)
-    _write_output(all_findings, args, chains=chains, summary=summary, delta=delta, base=base)
+    _write_output(all_findings, args, chains=chains, summary=summary, delta=delta,
+                  base=base, network=network)
 
     fail_on   = getattr(args, "fail_on", "high")
     fail_sevs = _FAIL_SEVERITIES.get(fail_on, {"CRITICAL", "HIGH"})
@@ -550,6 +597,7 @@ def _write_output(
     summary: Optional[dict] = None,
     delta: Optional[dict] = None,
     base: Optional[str] = None,
+    network: Optional[dict] = None,
 ) -> None:
     from reporter import JsonReporter, HtmlReporter, MarkdownReporter, SarifReporter
     base = base or _compute_base(args)
@@ -565,6 +613,8 @@ def _write_output(
     }
     if delta is not None:
         data["delta"] = delta
+    if network is not None:
+        data["network"] = network
     # HTML is always generated
     path = HtmlReporter().save(data, f"{base}.html")
     log.info("%s[+] HTML  : %s%s", C_GREEN, path, C_RESET)
@@ -698,6 +748,24 @@ Examples:
         "--schedule-max-runs", type=int, default=None, dest="schedule_max_runs",
         metavar="N",
         help="Mandatory hard cap on scheduled runs when --schedule is used.",
+    )
+    parser.add_argument(
+        "--rate-limit-delay", type=float, default=None, dest="rate_limit_delay",
+        metavar="SECONDS",
+        help=("Polite fixed delay (seconds) before each request per host, overriding "
+              "config.yaml (default from config; 0 = off). Respects observed server "
+              "restrictions; does NOT rotate IP/MAC/proxy."),
+    )
+    parser.add_argument(
+        "--rate-limit-max-wait", type=float, default=None, dest="rate_limit_max_wait",
+        metavar="SECONDS",
+        help=("Maximum single wait (seconds) honoured before the host is paused for an "
+              "authorized resume instead of waiting longer (overrides config)."),
+    )
+    parser.add_argument(
+        "--rate-limit-max-events", type=int, default=None, dest="rate_limit_max_events",
+        metavar="N",
+        help="Maximum rate-limit events recorded in the report ledger (overrides config).",
     )
     parser.add_argument("-v", "--verbose", action="store_true",
                         help="Verbose output")

@@ -22,7 +22,8 @@
 | 🧠 | Attack Chain Correlation Engine |
 | 📊 | CVSS v3.1 Severity Scoring — per finding, automatically applied |
 | ⚡ | Concurrent module execution (`--threads`, default 4) with per-module error isolation and reproducible, deduplicated output |
-| 🧾 | HTML Report (always) + optional JSON / Markdown output |
+| 🧾 | HTML Report (always) + optional JSON / Markdown / SARIF output |
+| 🐢 | Responsible rate-limit management — honours `Retry-After`, bounded backoff, per-host pause + authorized resume (no IP/MAC/proxy rotation) |
 | 🔐 | CI/CD Security Gate Support — configurable exit code threshold |
 
 ---
@@ -498,6 +499,9 @@ Options:
   --automation      Run a declarative automation profile (YAML, data-only)
   --schedule        With --automation: interval (15m/1h/24h); needs --schedule-max-runs
   --schedule-max-runs  Mandatory hard cap on scheduled runs
+  --rate-limit-delay   Polite fixed delay (s) before each request per host (overrides config; 0 = off)
+  --rate-limit-max-wait  Max single wait (s) before pausing the host for an authorized resume
+  --rate-limit-max-events  Max rate-limit events recorded in the report ledger
   -w, --wordlist    Custom payload: file path, folder, or literal string
   --fail-on         Exit code 1 threshold: critical / high / medium / none (default: high)
   -v, --verbose     Enable verbose progress output
@@ -533,7 +537,46 @@ python main.py -u http://api.target.com --modules api,ai,auth,crypto --json
 
 # Intercept traffic through Burp Suite
 python main.py -u http://target.com --proxy http://127.0.0.1:8080 -v
+
+# Polite scan: 0.5s between requests, pause a host if it asks for >30s
+python main.py -u http://app.com --rate-limit-delay 0.5 --rate-limit-max-wait 30
 ```
+
+---
+
+## Rate-Limit & Network Management
+
+AWPTF respects a target's request restrictions. It **passively observes** the responses the
+authorized scan already produces (it issues no extra probes to discover thresholds) and, when
+a server signals throttling, backs off politely and reports what happened.
+
+| Signal | Classification |
+|---|---|
+| HTTP `429` | Confirmed rate-limit |
+| Explicit `Retry-After` (seconds or HTTP-date) | Confirmed server-requested restriction |
+| HTTP `403` alone | *Suspected* blocking (not auto-confirmed) |
+| HTTP `503` alone | Service error (not throttling) |
+| Connection reset / repeated timeouts | Network event — **never** a vulnerability |
+
+- **Per-host, thread-shared state:** every concurrent module honours the same host's backoff and
+  pause, so one thread never keeps hammering a host another thread has paused.
+- **Bounded exponential backoff** with a configurable cap; a `Retry-After` is honoured, but if the
+  required wait exceeds `maximum_wait_seconds` the host is **paused** rather than the restriction
+  being ignored.
+- **Automatic pause + authorized resume:** after repeated blocking a host is paused with a recorded
+  reason and surfaced to the operator; it is **never** resumed silently.
+- **Network diagnostics** (latency, timeouts, resets, recovery) are tracked separately from findings
+  and summarised in the report (JSON `network` block, HTML/Markdown *Network & Rate-Limit* section,
+  SARIF run `properties.rateLimit`). Events are **redacted** — no headers, cookies, credentials or
+  bodies are stored.
+
+Configure under `rate_limit:` in `config.yaml`; override with `--rate-limit-delay`,
+`--rate-limit-max-wait`, `--rate-limit-max-events`.
+
+> **Not an evasion tool.** AWPTF deliberately has **no** IP rotation, MAC spoofing, proxy hopping or
+> block-bypass behaviour. A fixed operator-configured `--proxy` is ordinary network configuration and
+> never changes automatically when a target blocks traffic. If a target blocks access, AWPTF records
+> the event, pauses the assessment and waits for an authorized decision.
 
 ---
 
