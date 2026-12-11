@@ -1,4 +1,4 @@
-# web-vuln-scanner v2.0.0 — configuration
+# web-vuln-scanner v2.1.0 — configuration
 # CLI flags always override these values.
 
 scan:

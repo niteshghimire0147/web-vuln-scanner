@@ -1,5 +1,5 @@
 """
-main.py - Web Application Vulnerability Scanner v2.0.0
+main.py - Web Application Vulnerability Scanner v2.1.0
 
 Scans web applications for:
   OWASP Web Application Top 10 (2021)
@@ -74,7 +74,7 @@ try:
 except ImportError:
     C_GREEN = C_RED = C_YELLOW = C_CYAN = C_BOLD = C_RESET = C_MAGENTA = C_BLUE = ""
 
-VERSION = "2.0.0"
+VERSION = "2.1.0"
 MAX_THREADS = 16
 BANNER = f"""\
 {C_CYAN}{C_BOLD}

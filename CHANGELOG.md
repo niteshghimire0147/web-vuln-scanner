@@ -5,7 +5,49 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
-### Added (2.1.0, in progress)
+_Nothing yet._
+
+## [2.1.0] - 2026-12-11
+
+AWPTF v2.1.0 upgrades the v2.0.0 scanner, across nine independently reviewed phases, into an
+evidence-based assessment framework with deterministic reporting, standardized output, optional
+AI-assisted review, external report ingestion and responsible rate-limit management. It remains
+independently developed — no wrapper around another scanner, no external scanner dependency.
+
+**Release summary**
+- Response-context capture feeding the false-positive verification pipeline (Phase 1).
+- Verification-status taxonomy — `confirmed` / `suspected` / `unverified`, each with a reason (Phase 2).
+- Existing-response evidence capture wired across six modules (Phase 2.1).
+- Per-module evidence classification of captured responses (Phase 2.2).
+- Evidence-based attack-chain correlation with per-step predicates and confirmed-step gating (Phase 4).
+- Optional advisory LLM verification and opt-in LLM promotion — both off by default (Phases 5, 6.5).
+- Native SARIF 2.1.0 reporting (Phase 6).
+- Native declarative automation profiles (data-only), bounded scheduling and delta reporting (Phase 7).
+- External SARIF and native-JSON ingestion with finding provenance and idempotent deduplication (Phase 7).
+- Native rate-limit detection, Retry-After handling (seconds + HTTP-date), bounded exponential backoff,
+  network monitoring, and automatic scan pausing with authorized resume (Phase 9).
+
+Deterministic findings output, the stdout-silent/stderr-logging contract, the output directory and
+report filenames, the exit-code contract, and all existing CLI flags are preserved; new flags are
+additive. **By design there is no IP/MAC/proxy rotation or block-bypass functionality.** Tests: 421
+passing, 1 skipped.
+
+**Known limitations**
+- SARIF output is validated against a documented **structural subset** of SARIF 2.1.0. Full
+  official-schema validation is a skipped test that runs only once
+  `tests/fixtures/sarif-2.1.0.official.schema.json` is provided; the subset is never presented as
+  complete official compliance.
+- Rate-limit activity is runtime **diagnostics** in the report's `network` block — it is not a finding,
+  carries no `verification_status`, and does not participate in `--delta`.
+- Authorized resume is a programmatic API (`RateLimitManager.authorize_resume`); this release adds no
+  CLI resume flag or prompt, so within a single CLI run a paused host stays paused for that run.
+- The legacy `core/` components (`ScannerEngine`, `EndpointManager`, `core/crawler.py`,
+  `core/report.py`, `core/auth.py`) remain unused by `main.py`; the live execution path is `run_jobs`.
+- Detection effectiveness (precision/recall) is not measured by the test suite and must be evaluated
+  separately against labelled, authorized lab targets. The synthetic per-module distribution below is a
+  regression fixture, not a research result.
+
+### Added (2.1.0)
 - **Phase 1 — response capture & false-positive pipeline.** `ScannerBase.attach_response_context()`
   captures status/allowlisted headers/body-excerpt/payload on SQLi and XSS findings; the FP stage runs
   after collection and labels them from the response body, downgrading unconfirmable candidates to

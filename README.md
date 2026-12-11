@@ -1,12 +1,13 @@
-# 🛡️ Web Vulnerability Scanner v2.0.0
+# 🛡️ Web Vulnerability Scanner v2.1.0
 
 > **A modular, CI-ready Web + API + AI Security Testing Framework built for modern penetration testing and DevSecOps pipelines.**
 
 [![CI](https://github.com/niteshghimire0147/web-vuln-scanner/actions/workflows/ci.yml/badge.svg)](https://github.com/niteshghimire0147/web-vuln-scanner/actions)
+[![Version](https://img.shields.io/badge/Version-2.1.0-blue)]()
 [![Python](https://img.shields.io/badge/Python-3.9%2B-blue?logo=python)](https://python.org)
 [![OWASP](https://img.shields.io/badge/OWASP-Top%2010%20%7C%20API%20%7C%20AI-red)](https://owasp.org)
 [![MITRE ATT&CK](https://img.shields.io/badge/MITRE-ATT%26CK%20Mapped-orange)](https://attack.mitre.org)
-[![Tests](https://img.shields.io/badge/Tests-200%2F200%20Passing-brightgreen)]()
+[![Tests](https://img.shields.io/badge/Tests-421%20passing%2C%201%20skipped-brightgreen)]()
 [![License](https://img.shields.io/badge/License-MIT-green)](LICENSE)
 [![Authorized Use Only](https://img.shields.io/badge/Use-Authorized%20Testing%20Only-yellow)]()
 
@@ -564,7 +565,11 @@ a server signals throttling, backs off politely and reports what happened.
   required wait exceeds `maximum_wait_seconds` the host is **paused** rather than the restriction
   being ignored.
 - **Automatic pause + authorized resume:** after repeated blocking a host is paused with a recorded
-  reason and surfaced to the operator; it is **never** resumed silently.
+  reason and surfaced to the operator (stderr log + report); it is **never** resumed silently. Resume
+  is exposed as a programmatic API — `RateLimitManager.authorize_resume(host)` — for embedding and
+  automation. **This release adds no CLI flag, interactive prompt or live-reload for resume:** within a
+  single non-interactive CLI run a paused host stays paused for the remainder of that run (its further
+  requests fail fast and the pause is reported), and re-running the scan starts fresh.
 - **Network diagnostics** (latency, timeouts, resets, recovery) are tracked separately from findings
   and summarised in the report (JSON `network` block, HTML/Markdown *Network & Rate-Limit* section,
   SARIF run `properties.rateLimit`). Events are **redacted** — no headers, cookies, credentials or
@@ -765,7 +770,7 @@ python main.py -u http://target.com -o myreport --json --markdown
 
 ```
   +==================================================================+
-  |       Web Application Vulnerability Scanner  v2.0.0             |
+  |       Web Application Vulnerability Scanner  v2.1.0             |
   |  OWASP Web Top 10 (2021) · API Top 10 (2023) · AI Top 10 (2025)|
   |  *** AUTHORIZED TESTING ONLY ***                                 |
   +==================================================================+

@@ -472,8 +472,9 @@ class RateLimitManager:
         if self._notifier is not None and classification in (CONFIRMED, SUSPECTED, "paused"):
             try:
                 self._notifier(dict(event))
-            except Exception:
-                pass
+            except Exception as exc:        # a notifier must never break a scan
+                if self._log is not None:
+                    self._log.debug("rate-limit notifier failed: %s", exc)
 
 
 def guard_session(session: requests.Session, manager: "RateLimitManager",
