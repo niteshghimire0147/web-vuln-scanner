@@ -5,6 +5,18 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added (2.1.0, in progress)
+- **Phase 1 — response capture & false-positive pipeline.** `ScannerBase.attach_response_context()`
+  captures status/allowlisted headers/body-excerpt/payload on SQLi and XSS findings; the FP stage runs
+  after collection and labels them from the response body, downgrading unconfirmable candidates to
+  `suspected` instead of dropping them. Internal `_`-prefixed fields are stripped before reporting.
+  Config: `false_positive.response_body_max_bytes`, `excerpt_max_chars`.
+- **Phase 2 — verification-status taxonomy.** Every finding carries `verification_status`
+  (`confirmed`/`suspected`/`unverified`), `verification_reason` and `source`. `core/verification.py`
+  marks deterministic modules (`headers`, `crypto`) confirmed, preserves FP labels, and leaves the rest
+  `unverified` with a reason. Surfaced in HTML (badge + legend), Markdown (column + summary table), JSON
+  (fields), and the stderr summary (`Confirmed N · Suspected M · Unverified K`). No new probes added.
+
 ### Fixed
 - **CVSS scoring and attack-chain correlation now run.** `main.py` passes all findings through
   `core.result_collector.ResultCollector` (dedup + CVSS v3.1) and `core.attack_chain.AttackChainEngine`;

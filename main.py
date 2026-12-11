@@ -44,6 +44,7 @@ from utils.payload_loader  import resolve_payloads
 from core.result_collector import ResultCollector, strip_internal_fields
 from core.attack_chain     import AttackChainEngine
 from core.scanner_engine   import run_jobs, JobResult
+from core.verification     import apply_verification_defaults, verification_counts
 
 log = get_logger(__name__)
 
@@ -164,9 +165,13 @@ def post_process(findings: list, fp_config: object = None) -> tuple[list, list, 
         )
         scored, filtered_out = fp_filter.filter_findings(scored)
 
+    # Verification taxonomy: guarantee every finding has an explicit status.
+    apply_verification_defaults(scored)
+
     chains = AttackChainEngine().correlate(scored)
     summary = collector.summary()
     summary["filtered_out"] = len(filtered_out)
+    summary["verification_counts"] = verification_counts(scored)
     return scored, chains, summary
 
 
@@ -365,6 +370,12 @@ def run_scan(args: argparse.Namespace) -> int:
     strip_internal_fields(all_findings)
 
     _print_summary(all_findings, elapsed)
+    vc = summary.get("verification_counts", {})
+    if all_findings:
+        print(f"  {C_BOLD}Verification{C_RESET}   : "
+              f"{C_GREEN}Confirmed {vc.get('confirmed', 0)}{C_RESET} · "
+              f"{C_YELLOW}Suspected {vc.get('suspected', 0)}{C_RESET} · "
+              f"Unverified {vc.get('unverified', 0)}", file=sys.stderr)
     if chains:
         print(f"  {C_MAGENTA}{C_BOLD}Attack chains  : {len(chains)}{C_RESET}", file=sys.stderr)
         for c in chains:

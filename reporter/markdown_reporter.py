@@ -12,6 +12,10 @@ _SEV_EMOJI = {
     "LOW": "🟢", "INFORMATIONAL": "🔵",
 }
 
+_VERIFY_EMOJI = {
+    "confirmed": "✅", "suspected": "⚠️", "unverified": "❔",
+}
+
 
 class MarkdownReporter:
     def render(self, data: dict[str, Any]) -> str:
@@ -23,9 +27,12 @@ class MarkdownReporter:
                     or datetime.now(timezone.utc).isoformat())
 
         counts: dict[str, int] = {}
+        vcounts: dict[str, int] = {"confirmed": 0, "suspected": 0, "unverified": 0}
         for f in findings:
             sev = f.get("severity", "LOW")
             counts[sev] = counts.get(sev, 0) + 1
+            vs = f.get("verification_status", "unverified")
+            vcounts[vs] = vcounts.get(vs, 0) + 1
 
         lines = [
             "# Web Vulnerability Scan Report",
@@ -43,6 +50,15 @@ class MarkdownReporter:
             c = counts.get(sev, 0)
             emoji = _SEV_EMOJI.get(sev, "")
             lines.append(f"| {emoji} **{sev}** | {c} |")
+
+        lines += [
+            "",
+            "| Verification | Count |",
+            "|--------------|-------|",
+        ]
+        for vs in ("confirmed", "suspected", "unverified"):
+            lines.append(f"| {_VERIFY_EMOJI.get(vs, '')} **{vs.capitalize()}** "
+                         f"| {vcounts.get(vs, 0)} |")
 
         if chains:
             lines += ["", f"## Attack Chains ({len(chains)})", ""]
@@ -75,7 +91,12 @@ class MarkdownReporter:
             lines.append("")
             lines.append("| Field | Value |")
             lines.append("|-------|-------|")
+            vs = f.get("verification_status", "unverified")
             lines.append(f"| **Severity** | `{sev}` |")
+            lines.append(
+                f"| **Verification** | {_VERIFY_EMOJI.get(vs, '')} `{vs}`"
+                f"{' — ' + str(f.get('verification_reason')) if f.get('verification_reason') else ''} |"
+            )
             lines.append(f"| **URL** | `{f.get('url', '')}` |")
             lines.append(f"| **OWASP** | {f.get('owasp_id', 'N/A')} |")
             if f.get("cwe_id"):

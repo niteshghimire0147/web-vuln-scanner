@@ -102,6 +102,11 @@ class ScannerBase(ABC):
             "cwe_id": cwe_id,
             "parameter": parameter,
             "payload": payload,
+            # Verification taxonomy (Phase 2). Default is the honest, lowest
+            # claim; modules / FP filter / the central classifier upgrade it.
+            "verification_status": "unverified",
+            "verification_reason": "",
+            "source": "scanner",
         }
 
     def _log(self, msg: str) -> None:

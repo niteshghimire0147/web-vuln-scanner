@@ -807,17 +807,39 @@ Recommended lab targets: [DVWA](http://dvwa.co.uk/), [WebGoat](https://owasp.org
 
 ---
 
+## Verification Status
+
+Every finding carries a `verification_status` describing how strongly the
+scanner's **own** evidence supports it. Classification uses only evidence that
+was already collected during the scan — it never issues extra probes to raise a
+status, and nothing is silently dropped.
+
+| Status | Meaning | Assigned to (current build) |
+|---|---|---|
+| `confirmed` | The scanner directly observed the issue | `headers` and `crypto` (deterministic configuration checks); SQLi/XSS when the response body carries a DB-error signature / unencoded reflection |
+| `suspected` | An indicator exists but the evidence is inconclusive | SQLi/XSS where the body did not confirm (e.g. HTTP 500 without a DB-error signature, or an entity-encoded reflection) |
+| `unverified` | No automated verification evidence was captured for this class in this run | `bac`, `ssrf`, `auth`, `api`, `ai`, `info` — response-body confirmation for these is not wired yet (see Known Limitations) |
+
+A `verification_reason` accompanies every finding. Reports show the status
+(HTML badge + legend, Markdown column + summary table, JSON fields
+`verification_status` / `verification_reason`), and the scan summary prints
+`Confirmed N · Suspected M · Unverified K`. A verification status is the
+scanner's confidence in its **own** evidence; it is not a severity rating and
+not independent proof of exploitability.
+
 ## Fixed in 2.1.0 (in progress)
 
 | Area | Was | Now |
 |---|---|---|
 | False positives | The CLI called the FP filter without response bodies, so it never validated SQLi/XSS findings in a real scan | Active modules attach response context (`ScannerBase.attach_response_context`); the FP stage runs after collection and labels SQLi/XSS findings `confirmed` / `suspected` from the response body — candidates it cannot confirm are downgraded, never silently dropped |
+| Verification | Findings had no confidence signal | Every finding carries `verification_status` (`confirmed`/`suspected`/`unverified`) + reason, surfaced in all reporters and the summary |
 
 ## Known Limitations
 
 | Area | Limitation |
 |---|---|
-| SQLi | Time-based probes are skipped whenever a payload list is loaded, and `data/sqli.txt` is loaded by default — so time-based detection does not run in a default scan |
+| SQLi | Time-based probes are skipped whenever a payload list is loaded, and `data/sqli.txt` is loaded by default — so time-based detection does not run in a default scan. Time-based findings record only an absolute elapsed time (no baseline/delta), so they classify as `unverified` |
+| Verification coverage | Only `headers`, `crypto`, `sqli` and `xss` currently produce `confirmed`/`suspected` statuses. `bac`, `ssrf`, `auth`, `api`, `ai` and `info` stay `unverified` until their already-fetched responses are wired into the verifier (a planned, non-probe evidence-capture step) |
 | Payload files | `data/lfi.txt`, `cmdi.txt`, `ssti.txt`, `xxe.txt` are not used by any module |
 | Crawling | Depth-limited; JavaScript-rendered SPAs (React, Vue, Angular) require supplemental tooling (Playwright/Selenium) |
 | XSS | Reflection-based detection only; DOM-based and stored XSS require runtime execution or two-phase retrieval |

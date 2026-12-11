@@ -180,10 +180,12 @@ def test_post_process_runs_fp_after_collection():
     json.dumps(scored)                                 # still serializable
 
 
-def test_post_process_without_fp_config_skips_verification():
+def test_post_process_without_fp_config_skips_fp_confirmation():
+    # Phase 2 still guarantees a status, but without fp_config the FP filter
+    # does not run, so a SQLi finding is NOT confirmed — it stays unverified.
     findings = [_finding("sqli", "You have an error in your SQL syntax")]
     scored, _, _ = main.post_process(findings)          # no fp_config
-    assert "verification_status" not in scored[0]
+    assert scored[0]["verification_status"] == "unverified"
 
 
 # ── Module integration: SQLi/XSS actually attach context in a mocked scan ────

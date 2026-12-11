@@ -24,6 +24,10 @@ _RISK_COLOURS = {
     "CRITICAL": "#dc2626", "HIGH": "#ea580c", "MEDIUM": "#d97706", "LOW": "#16a34a",
 }
 
+_VERIFY_COLOURS = {
+    "confirmed": "#15803d", "suspected": "#b45309", "unverified": "#64748b",
+}
+
 _OWASP_LABELS = {
     "A01:2021": "Broken Access Control",
     "A02:2021": "Cryptographic Failures",
@@ -60,11 +64,14 @@ class HtmlReporter:
         ts       = (data.get("generated_at") or data.get("timestamp")
                     or datetime.now(timezone.utc).isoformat())
 
-        # ── Severity counts ───────────────────────────────────────────────
+        # ── Severity + verification counts ─────────────────────────────────
         counts: dict[str, int] = {}
+        vcounts: dict[str, int] = {"confirmed": 0, "suspected": 0, "unverified": 0}
         for f in findings:
             sev = str(f.get("severity", "LOW")).upper()
             counts[sev] = counts.get(sev, 0) + 1
+            vs = str(f.get("verification_status", "unverified"))
+            vcounts[vs] = vcounts.get(vs, 0) + 1
 
         total = len(findings)
         risk_label = (
@@ -155,16 +162,27 @@ class HtmlReporter:
             if f.get("cwe_id"):
                 extra += f'<p><strong>CWE:</strong> {_e(f["cwe_id"])}</p>'
 
+            vstatus = str(f.get("verification_status", "unverified"))
+            vcolour = _VERIFY_COLOURS.get(vstatus, "#64748b")
+            vreason = f.get("verification_reason") or ""
+            verify_block = (
+                f'<p><strong>Verification:</strong> '
+                f'<span class="badge" style="background:{vcolour}">{_e(vstatus)}</span>'
+                f'{(" " + _e(vreason)) if vreason else ""}</p>'
+            )
+
             cards_html.append(f"""
-      <div class="card">
+      <div class="card" data-verification="{_e(vstatus)}">
         <div class="card-header" style="border-left:5px solid {colour}">
           <span class="badge" style="background:{colour}">{_e(sev)}</span>
+          <span class="badge" style="background:{vcolour}" title="verification status">{_e(vstatus)}</span>
           <strong>[F{i:03d}] {_e(f.get("title", ""))}</strong>
           <span class="owasp-tag">{_e(owasp)} {_e(_OWASP_LABELS.get(owasp, ""))}</span>
         </div>
         <div class="card-body">
           <p><strong>URL:</strong> <code>{_e(f.get("url", ""))}</code></p>
           {extra}
+          {verify_block}
           {cvss_block}
           <p><strong>Description:</strong> {_e(f.get("description", ""))}</p>
           <p><strong>Evidence:</strong> <code class="evidence">{_e(f.get("evidence", ""))}</code></p>
@@ -250,6 +268,12 @@ class HtmlReporter:
   <div class="risk-banner">
     <h2>Overall Risk: {risk_label}</h2>
     <div style="margin-top:8px">{badges_html}</div>
+    <div style="margin-top:10px">
+      <strong class="muted">Verification:</strong>
+      <span class="badge" style="background:{_VERIFY_COLOURS['confirmed']}">{vcounts.get('confirmed', 0)} confirmed</span>
+      <span class="badge" style="background:{_VERIFY_COLOURS['suspected']}">{vcounts.get('suspected', 0)} suspected</span>
+      <span class="badge" style="background:{_VERIFY_COLOURS['unverified']}">{vcounts.get('unverified', 0)} unverified</span>
+    </div>
   </div>
 {chains_section}
   <section>
