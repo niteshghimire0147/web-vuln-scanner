@@ -1,0 +1,104 @@
+# Changelog
+
+All notable changes to this project will be documented in this file.
+Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
+
+## [Unreleased]
+
+### Fixed
+- **CVSS scoring and attack-chain correlation now run.** `main.py` passes all findings through
+  `core.result_collector.ResultCollector` (dedup + CVSS v3.1) and `core.attack_chain.AttackChainEngine`;
+  previously the `core/` layer was never called. Reports (HTML/JSON/Markdown) now include CVSS
+  score/vector per finding, a summary block and an Attack Chains section.
+- **CVSS preset selection** is CWE-first, then ordered title keywords, then a severity-based fallback.
+  Previously every "header" finding got the HSTS score and every title containing "api" got the BOLA
+  score. Each score records its `preset` and `source` (`cwe` / `keyword` / `severity`).
+- **ResultCollector** keeps module-specific fields (`title`, `url`, `mitre`, ...) instead of dropping them.
+- **Attack-chain false positives.** Keywords now match on word boundaries ("ai" no longer matches
+  "contains"), rules match title/type/evidence/CWE/OWASP rather than generic description prose, and each
+  step of a chain must come from a different finding. A plain static page previously produced a
+  Critical "AI Prompt Injection" chain.
+- **MITRE mapping.** SSRF, IDOR, JWT, API and LLM findings were all mapped to "Information Disclosure".
+  Added SSRF (T1190), cleartext transport (T1040) and LLM prompt injection (MITRE ATLAS AML.T0051);
+  unmapped findings are left without a technique instead of a wrong one.
+- **HTML report XSS.** All finding values are now HTML-escaped, non-http(s) links are dropped and the
+  report carries a restrictive CSP. Previously captured payloads in evidence executed when the report
+  was opened.
+- **Cookie CWE IDs.** Missing HttpOnly is CWE-1004 and missing SameSite is CWE-1275 (all were CWE-614);
+  flags are parsed from cookie attributes only, so a cookie *named* `secure_*` no longer hides a
+  missing Secure flag.
+- Report footers show the real scanner version (HTML said v1.0); removed deprecated `datetime.utcnow()`.
+
+### Changed
+- **TLS certificate verification is on by default.** Use `-k` / `--insecure` to disable it
+  (e.g. self-signed lab certificates). The API scanner now follows the session setting.
+
+### Added
+- **Concurrent module execution.** `core.scanner_engine.run_jobs()` runs modules in parallel
+  (`--threads`, default 4, max 16) with one cloned session per job. A module that raises is reported in
+  `summary.module_errors` and the scan continues (previously one exception aborted the whole scan).
+  Results merge in job order, so output is identical for any thread count.
+- **Deduplication:** URLs are normalised (scheme/host case, default ports, fragment, trailing slash,
+  query order) before fingerprinting; duplicates increment `occurrences`; a higher-severity duplicate
+  replaces the stored finding; output ordering is deterministic.
+- Report summary includes `module_stats` (findings + seconds per module) and `raw_findings`.
+- `pyproject.toml` (packaging, `web-vuln-scanner` entry point, pytest/coverage/bandit/mypy config).
+- `Dockerfile` (non-root) and `.dockerignore`.
+- `.github/workflows/ci.yml`: tests on Python 3.9–3.13 with coverage, bandit, Docker build + smoke test.
+- Tests: `test_post_processing.py`, `test_attack_chain.py`, `test_engine_and_dedup.py` (70 tests; suite now 135).
+- Software-quality unit tests for the six previously-untested scanner modules
+  (`broken_access_control`, `broken_auth_scanner`, `ssrf_scanner`, `api_scanner`,
+  `ai_scanner`, `crawler`) — 65 tests, all using mocked HTTP and synthetic
+  fixtures with no live scanning. Suite now 200. Coverage of these modules rose
+  from 12–21% to 35–93% (project total 42% → 55%). Scope, method-by-method
+  exclusions, and the coverage-vs-effectiveness caveat are documented in
+  `tests/MODULE_TEST_PLAN.md`.
+
+### Fixed (engine)
+- `core.scanner_engine._eps_to_url_params()` returned `{url, params}` but modules read `param_name`,
+  so URL-parameter testing through `ScannerEngine` silently never ran.
+
+### Documentation
+- README corrected to match the implementation: removed four OWASP modules that do not exist, marked
+  unimplemented API/LLM checks, fixed the pipeline diagram and MITRE table, documented that the CLI does
+  not feed response bodies to the FP filter, removed references to the missing `examples/` directory.
+
+## [2.0.0] - 2026-04-26
+
+### Added
+- **Broken Access Control scanner** (A01:2021) - IDOR, path traversal, forced browsing, HTTP verb tampering
+- **Cryptographic Failures scanner** (A02:2021) - HTTP transmission, cookie flags, HSTS validation, credential leakage
+- **Broken Authentication scanner** (A07:2021) - Default credentials, account lockout bypass, JWT misconfiguration
+- **SSRF scanner** (A10:2021) - Cloud metadata endpoints, loopback injection, header-based SSRF
+- **API Security scanner** (API Top 10 2023) - BOLA, broken auth, rate limiting, CORS, shadow API versioning
+- **AI/LLM Security scanner** (AI Top 10 2025) - Prompt injection, insecure output handling, model theft, supply chain
+- **MITRE ATT&CK mapping** for all findings with technique IDs and tactic classification
+- **False-positive filter** with configurable thresholds for SQL error matching and XSS reflection validation
+- **YAML configuration** (`config.yaml`) for scan parameters, module selection, and output settings
+- **Structured logging** with configurable verbosity via `utils/logger.py`
+- **Markdown report format** alongside existing HTML and JSON
+- **SECURITY.md** responsible disclosure policy
+- **GitHub Issue Templates** for bug reports and feature requests
+
+### Changed
+- Expanded module count from 4 to 10 (full OWASP coverage)
+- Improved crawler with configurable depth, max pages, and delay between requests
+- Enhanced CLI with `--proxy`, `--header`, `--cookie`, `--delay`, `--max-pages` options
+- Upgraded HTML report with severity color coding and structured finding cards
+
+### Fixed
+- Resolved merge conflicts from v1/v2 branch integration
+- Fixed Unicode character encoding issues in CLI banner
+
+## [1.0.0] - 2025-04-15
+
+### Added
+- Web crawler with same-origin policy enforcement, form extraction, URL parameter extraction
+- Header auditor: 6 required headers + 4 dangerous info-leaking headers
+- SQL injection scanner: error-based (20+ DB signatures) + time-based blind
+- Reflected XSS scanner with 8 payload variants and unescaped reflection detection
+- Information disclosure scanner: 25 sensitive paths + verbose error detection
+- HTML report with inline SVG severity bar chart
+- JSON and text report formats
+- GitHub Actions CI workflow
+- DVWA demo environment in `examples/`

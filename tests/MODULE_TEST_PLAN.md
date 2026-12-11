@@ -1,0 +1,77 @@
+# Module-Level Test Plan & Coverage Notes
+
+**Scope:** independent, non-operational *software-quality* unit tests for the six
+previously-untested scanner modules. Every test uses mocked HTTP responses
+(`responses` library) and synthetic fixtures. **No test performs a live scan,
+contacts an external host, or sends an attack payload to a real system.**
+
+> **Code coverage ≠ detection effectiveness.** These tests show that the code
+> parses input, builds findings, serializes results, and handles errors
+> correctly. They do **not** measure whether the scanner actually detects real
+> vulnerabilities. Detection accuracy (precision/recall) must be evaluated
+> separately against labelled, authorized lab targets and reported on its own.
+
+## Line coverage before → after
+
+| Module | Before | After | New test file |
+|---|---|---|---|
+| `modules/broken_access_control.py` | 18% | **64%** | `test_broken_access_control.py` |
+| `modules/broken_auth_scanner.py` | 16% | **62%** | `test_broken_auth.py` |
+| `modules/ssrf_scanner.py` | 21% | **91%** | `test_ssrf_scanner.py` |
+| `modules/api_scanner.py` | 12% | **35%** | `test_api_scanner.py` |
+| `modules/ai_scanner.py` | 14% | **38%** | `test_ai_scanner.py` |
+| `modules/crawler.py` | 15% | **93%** | `test_crawler_module.py` |
+| **Project total** | 42% | **55%** | 65 new tests (200 total) |
+
+## What was tested (per module)
+
+- **BAC** — `_body_hash` determinism; `_matches_baseline` SPA/404 fingerprint
+  logic; IDOR integer-input validation and finding structure; path-traversal
+  signature detection; `scan_url_params` routing by parameter name; verb-tampering
+  restricted-resource guard; connection-error handling; JSON serialization.
+- **Authentication** — JWT header/claim parsing (`alg=none`, HS256 confusion,
+  missing `exp`), malformed/undecodable token handling, login-endpoint discovery,
+  JWT-in-cookie inspection, and no-lockout result formatting (with `time.sleep`
+  patched). Synthetic non-secret tokens only.
+- **SSRF** — probe-list selection (default vs `custom_payloads` override),
+  signature-match finding structure/serialization, clean-response negative case,
+  baseline + probe timeout/connection-error handling, `scan` parameter routing,
+  `scan_url_params` dedup, header-injection signature detection.
+- **API** — CORS logic (wildcard+credentials = critical; reflected origin with /
+  without credentials), verbose-error signature detection, endpoint discovery and
+  content-type/size gating, connection-error handling, serialization.
+- **AI** — endpoint discovery by response signature, `_send_ai_prompt` request-
+  format fallback (OpenAI → simple → GET) and response parsing, header-based
+  model-disclosure detection, error handling, serialization.
+- **Crawler** — same-origin scope enforcement, fragment stripping, duplicate
+  collapsing, HTML form/link parsing from fixtures, content-type gating,
+  `max_pages` limit, connection-error robustness, URL-parameter extraction.
+
+## Functions deliberately NOT unit-tested, and why
+
+These are the *active probe* methods. Asserting on their behavior would mean
+driving the attack-generation / payload-submission paths, which is outside the
+agreed scope (software quality only, no offensive-capability work). Their
+supporting logic — discovery, parsing, result formatting, error handling — **is**
+covered above, which is why `api_scanner` and `ai_scanner` remain lower.
+
+| Module | Excluded function(s) | Reason |
+|---|---|---|
+| BAC | `_check_forced_browsing`, `scan` | Bulk live-probe loops over ~50 sensitive paths; the decision helper `_matches_baseline` is tested instead. |
+| Auth | `_test_default_credentials`, `_check_password_reset`, `scan` | Submit credential pairs / probe reset endpoints (operational auth testing). |
+| SSRF | `scan` full orchestration | Drives probe submission end-to-end; individual probe/signature logic is tested directly. |
+| API | `_test_api1_bola`, `_test_api2_broken_auth`, `_test_api4_rate_limiting`, `_test_api5_bfla`, `_test_api9_inventory` | Object-ID enumeration, auth-bypass, request flooding, function-level-auth probing. |
+| AI | `_test_llm01`…`_test_llm10` | Send prompt-injection / model-DoS / disclosure payloads. |
+
+## Not testable — function does not exist
+
+The request listed **sitemap.xml and robots.txt parsing** for the crawler.
+`modules/crawler.py` does **not** implement these, so there is nothing to unit-test.
+This is noted as a Phase 2 feature candidate, not a coverage gap in existing code.
+
+## Running
+
+```bash
+pip install -r requirements-dev.txt
+pytest --cov                 # coverage config is in pyproject.toml
+```

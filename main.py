@@ -1,0 +1,572 @@
+"""
+main.py - Web Application Vulnerability Scanner v2.0.0
+
+Scans web applications for:
+  OWASP Web Application Top 10 (2021)
+  OWASP API Security Top 10 (2023)
+  OWASP AI Security Top 10 (2025)
+
+AUTHORIZED TESTING ONLY - Always obtain written permission before scanning.
+
+Usage:
+    python main.py --url http://localhost:8080 --format html -v
+    python main.py --url http://target.com --depth 2 --modules sqli,xss,headers,bac,crypto
+    python main.py --url http://api.target.com --modules api,ai --format all
+    python main.py --url http://target.com --cookie "PHPSESSID=abc123" -o report
+"""
+import sys
+import os
+import time
+import argparse
+from datetime import datetime
+from typing import Optional
+from urllib.parse import urlparse
+
+sys.path.insert(0, os.path.dirname(__file__))
+
+import requests
+from modules.crawler                import WebCrawler
+from modules.header_auditor         import HeaderAuditor
+from modules.sql_injection          import SQLiScanner
+from modules.xss_scanner            import XSSScanner
+from modules.info_disclosure        import InfoDisclosureScanner
+from modules.false_positive_filter  import FalsePositiveFilter
+from modules.broken_access_control  import BrokenAccessControlScanner
+from modules.cryptographic_failures import CryptographicFailuresScanner
+from modules.ssrf_scanner           import SSRFScanner
+from modules.broken_auth_scanner    import BrokenAuthScanner
+from modules.api_scanner            import APIScanner
+from modules.ai_scanner             import AIScanner
+from utils.logger          import get_logger, configure_root
+from utils.config          import load_config
+from utils.mitre           import get_dict as mitre_get, classify as mitre_classify
+from utils.payload_loader  import resolve_payloads
+from core.result_collector import ResultCollector, strip_internal_fields
+from core.attack_chain     import AttackChainEngine
+from core.scanner_engine   import run_jobs, JobResult
+
+log = get_logger(__name__)
+
+try:
+    from colorama import Fore, Style, init as colorama_init
+    colorama_init(autoreset=True)
+    C_GREEN   = Fore.GREEN
+    C_RED     = Fore.RED
+    C_YELLOW  = Fore.YELLOW
+    C_CYAN    = Fore.CYAN
+    C_BOLD    = Style.BRIGHT
+    C_RESET   = Style.RESET_ALL
+    C_MAGENTA = Fore.MAGENTA
+    C_BLUE    = Fore.BLUE
+except ImportError:
+    C_GREEN = C_RED = C_YELLOW = C_CYAN = C_BOLD = C_RESET = C_MAGENTA = C_BLUE = ""
+
+VERSION = "2.0.0"
+MAX_THREADS = 16
+BANNER = f"""\
+{C_CYAN}{C_BOLD}
+  +==================================================================+
+  |       Web Application Vulnerability Scanner  v{VERSION}            |
+  |                                                                  |
+  |  OWASP Web Top 10 (2021)  -  OWASP API Top 10 (2023)            |
+  |  OWASP AI / LLM Top 10 (2025)                                   |
+  |                                                                  |
+  |  *** AUTHORIZED TESTING ONLY ***                                 |
+  +==================================================================+
+{C_RESET}"""
+
+SEVERITY_COLORS = {
+    "CRITICAL":      C_RED + C_BOLD,
+    "HIGH":          C_RED,
+    "MEDIUM":        C_YELLOW,
+    "LOW":           C_GREEN,
+    "INFORMATIONAL": C_CYAN,
+}
+
+# Severities that trigger exit code 1 per --fail-on threshold.
+# "none" means the scanner always exits 0 (audit-only mode).
+_FAIL_SEVERITIES: dict[str, set] = {
+    "critical": {"CRITICAL"},
+    "high":     {"CRITICAL", "HIGH"},
+    "medium":   {"CRITICAL", "HIGH", "MEDIUM"},
+    "none":     set(),
+}
+
+ALL_MODULES = [
+    "headers",
+    "info",
+    "sqli",
+    "xss",
+    "bac",
+    "crypto",
+    "auth",
+    "ssrf",
+    "api",
+    "ai",
+]
+
+MODULE_LABELS = {
+    "headers": "Security Headers (A05:2021)",
+    "info":    "Information Disclosure (A05:2021)",
+    "sqli":    "SQL Injection (A03:2021)",
+    "xss":     "Cross-Site Scripting (A03:2021)",
+    "bac":     "Broken Access Control (A01:2021)",
+    "crypto":  "Cryptographic Failures (A02:2021)",
+    "auth":    "Broken Authentication (A07:2021)",
+    "ssrf":    "SSRF (A10:2021)",
+    "api":     "API Security Top 10 (2023)",
+    "ai":      "AI / LLM Top 10 (2025)",
+}
+
+def _tag(findings: list, module: str) -> list:
+    """Record which module produced each finding (used for grouping/dedup)."""
+    for f in findings:
+        f.setdefault("module", module)
+    return findings
+
+
+def attach_mitre(findings: list) -> None:
+    """Attach MITRE ATT&CK / ATLAS context where a confident mapping exists."""
+    for f in findings:
+        key = mitre_classify(f)
+        if key:
+            data = mitre_get(key)
+            if data:
+                f.setdefault("mitre", data)
+
+
+def post_process(findings: list, fp_config: object = None) -> tuple[list, list, dict]:
+    """
+    Deduplicate, CVSS-score, false-positive-verify, and correlate findings.
+
+    Order (Phase 1): collection (dedup + CVSS) → false-positive stage →
+    attack-chain correlation. The FP stage runs here, after collection and
+    before correlation, so it sees the response context the modules attached.
+
+    Args:
+        fp_config: a Config-like object with ``.get()``; when provided and
+                   ``false_positive.enabled`` is true, the FP verification
+                   stage runs. When None (e.g. in unit tests), it is skipped.
+
+    Returns:
+        (findings sorted by CVSS desc, attack chains, summary dict)
+    """
+    collector = ResultCollector()
+    for f in findings:
+        collector.add(f, module=f.get("module", ""))
+    scored = collector.all()
+
+    filtered_out: list = []
+    if fp_config is not None and fp_config.get("false_positive.enabled", True):
+        fp_filter = FalsePositiveFilter(
+            min_body_diff=fp_config.get("false_positive.min_body_diff_bytes", 50),
+            reflection_threshold=fp_config.get("false_positive.reflection_threshold", 0.8),
+        )
+        scored, filtered_out = fp_filter.filter_findings(scored)
+
+    chains = AttackChainEngine().correlate(scored)
+    summary = collector.summary()
+    summary["filtered_out"] = len(filtered_out)
+    return scored, chains, summary
+
+
+def build_session(args: argparse.Namespace) -> requests.Session:
+    session = requests.Session()
+    # TLS certificates are verified unless the user explicitly opts out.
+    session.verify = not getattr(args, "insecure", False)
+    session.headers.update({
+        "User-Agent": (
+            f"WebVulnScanner/{VERSION} (authorized-security-testing)"
+        ),
+    })
+    if args.cookie:
+        for cookie in args.cookie.split(";"):
+            if "=" in cookie:
+                name, _, value = cookie.strip().partition("=")
+                session.cookies.set(name.strip(), value.strip())
+    if args.header:
+        for h in args.header:
+            if ":" in h:
+                name, _, value = h.partition(":")
+                session.headers[name.strip()] = value.strip()
+    if args.proxy:
+        session.proxies = {"http": args.proxy, "https": args.proxy}
+    return session
+
+
+def _print_summary(findings: list, elapsed: float) -> None:
+    counts: dict = {}
+    for f in findings:
+        sev = f.get("severity", "LOW")
+        counts[sev] = counts.get(sev, 0) + 1
+
+    print(file=sys.stderr)
+    print(f"{C_BOLD}{'=' * 60}{C_RESET}", file=sys.stderr)
+    print(f"{C_BOLD}  Scan Summary{C_RESET}", file=sys.stderr)
+    print(f"{'=' * 60}", file=sys.stderr)
+    print(f"  Total findings : {len(findings)}", file=sys.stderr)
+    print(f"  Elapsed time   : {elapsed:.1f}s", file=sys.stderr)
+    print(file=sys.stderr)
+    for sev in ("CRITICAL", "HIGH", "MEDIUM", "LOW", "INFORMATIONAL"):
+        c = counts.get(sev, 0)
+        if c:
+            color = SEVERITY_COLORS.get(sev, "")
+            print(f"  {color}{sev:<15}{c}{C_RESET}", file=sys.stderr)
+    print(f"{C_BOLD}{'=' * 60}{C_RESET}", file=sys.stderr)
+    print(file=sys.stderr)
+
+
+def run_scan(args: argparse.Namespace) -> int:
+    print(BANNER, file=sys.stderr)
+    log.info("Target : %s", args.url)
+    log.info("Modules: %s", ", ".join(args.modules))
+    print(file=sys.stderr)
+
+    session      = build_session(args)
+    all_findings = []
+    start_time   = time.time()
+    threads      = max(1, min(int(getattr(args, "threads", 4) or 1), MAX_THREADS))
+
+    # Options shared by every module. Each job receives its own cloned
+    # session (see core.scanner_engine.clone_session) for thread safety.
+    def opts(sess: requests.Session) -> dict:
+        return dict(
+            session=sess,
+            target_url=args.url,
+            verbose=args.verbose,
+            timeout=args.timeout,
+            delay=args.delay,
+        )
+
+    # Resolve OWASP-mapped (or -w override) payloads for injection modules
+    w = getattr(args, "wordlist", None)
+    _sqli_payloads = resolve_payloads(w, "sqli")
+    _xss_payloads  = resolve_payloads(w, "xss")
+    _ssrf_payloads = resolve_payloads(w, "ssrf")
+
+    module_errors: dict = {}
+    module_stats:  dict = {}
+
+    def _on_done(res: JobResult) -> None:
+        label = MODULE_LABELS.get(res.name.split(":")[0], res.name)
+        if res.error:
+            print(f"      {C_RED}[!] {label}: module error — {res.error}{C_RESET}",
+                  file=sys.stderr)
+        else:
+            colour = C_RED if res.findings else C_GREEN
+            print(f"      {colour}[done] {label}: {len(res.findings)} finding(s) "
+                  f"in {res.elapsed:.1f}s{C_RESET}", file=sys.stderr)
+
+    def _collect(results: list) -> None:
+        for res in results:                      # job order, not completion order
+            module = res.name.split(":")[0]
+            all_findings.extend(_tag(res.findings, module))
+            stats = module_stats.setdefault(module, {"findings": 0, "seconds": 0.0})
+            stats["findings"] += len(res.findings)
+            stats["seconds"]  = round(stats["seconds"] + res.elapsed, 2)
+            if res.error:
+                module_errors[res.name] = res.error
+
+    # ── Phase 1: target-level modules (no crawl needed) ──────────────────────
+    passive_factories = {
+        "headers": lambda s: HeaderAuditor(**opts(s)).scan(),
+        "info":    lambda s: InfoDisclosureScanner(**opts(s)).scan(),
+        "bac":     lambda s: BrokenAccessControlScanner(**opts(s)).scan(),
+        "crypto":  lambda s: CryptographicFailuresScanner(**opts(s)).scan(),
+        "auth":    lambda s: BrokenAuthScanner(**opts(s)).scan(),
+        "ssrf":    lambda s: SSRFScanner(**opts(s), custom_payloads=_ssrf_payloads).scan(),
+        "api":     lambda s: APIScanner(**opts(s)).scan(),
+        "ai":      lambda s: AIScanner(**opts(s)).scan(),
+    }
+    phase1 = {m: f for m, f in passive_factories.items() if m in args.modules}
+    if phase1:
+        print(f"{C_CYAN}[1/3] Target-level checks: {', '.join(phase1)} "
+              f"(threads={threads}){C_RESET}", file=sys.stderr)
+        _collect(run_jobs(phase1, session, threads=threads, on_done=_on_done))
+
+    # ── Phase 2: crawler (feeds SQLi, XSS, BAC, SSRF; crypto reuses its URLs) ──
+    forms      = []
+    url_params = []
+    needs_crawl = any(m in args.modules for m in ("sqli", "xss", "bac", "ssrf"))
+    if needs_crawl:
+        print(f"{C_CYAN}[2/3] Crawler...{C_RESET}", file=sys.stderr)
+        crawler = WebCrawler(
+            base_url=args.url,
+            session=session,
+            max_depth=args.depth,
+            max_pages=args.max_pages,
+            timeout=args.timeout,
+            delay=args.delay,
+            verbose=args.verbose,
+        )
+        try:
+            urls, forms = crawler.crawl()
+            url_params  = crawler.extract_url_params(urls)
+            print(f"      {C_GREEN}Discovered {len(urls)} URL(s), "
+                  f"{len(forms)} form(s), "
+                  f"{len(url_params)} URL parameter(s){C_RESET}",
+                  file=sys.stderr)
+        except Exception as exc:  # crawler failure must not abort the report
+            module_errors["crawler"] = f"{type(exc).__name__}: {exc}"
+            print(f"      {C_RED}[!] Crawler error — {exc}{C_RESET}", file=sys.stderr)
+
+    # ── Phase 3: endpoint-level modules (use crawl results) ─────────────────
+    def _sqli(s):
+        sc = SQLiScanner(**opts(s), custom_payloads=_sqli_payloads)
+        sc.scan_forms(forms)
+        sc.scan_url_params(url_params)
+        return sc.findings
+
+    def _xss(s):
+        sc = XSSScanner(**opts(s), custom_payloads=_xss_payloads)
+        sc.scan_forms(forms)
+        sc.scan_url_params(url_params)
+        return sc.findings
+
+    def _params(cls, **extra):
+        def job(s):
+            sc = cls(**opts(s), **extra)
+            sc.scan_url_params(url_params)
+            return sc.findings
+        return job
+
+    phase3 = {}
+    if "sqli" in args.modules:
+        phase3["sqli"] = _sqli
+    if "xss" in args.modules:
+        phase3["xss"] = _xss
+    if url_params:
+        if "bac" in args.modules:
+            phase3["bac:params"] = _params(BrokenAccessControlScanner)
+        if "ssrf" in args.modules:
+            phase3["ssrf:params"] = _params(SSRFScanner, custom_payloads=_ssrf_payloads)
+        if "crypto" in args.modules:
+            phase3["crypto:params"] = _params(CryptographicFailuresScanner)
+    if phase3:
+        print(f"{C_CYAN}[3/3] Endpoint-level checks: {', '.join(phase3)}{C_RESET}",
+              file=sys.stderr)
+        _collect(run_jobs(phase3, session, threads=threads, on_done=_on_done))
+
+    elapsed = time.time() - start_time
+
+    # Attach MITRE ATT&CK context
+    attach_mitre(all_findings)
+
+    # Collection (dedup + CVSS) → false-positive verification → attack chains.
+    # The FP stage runs inside post_process, after collection and before
+    # correlation, so it consumes the response context attached by the modules.
+    cfg = load_config()
+    raw_count = len(all_findings)
+    all_findings, chains, summary = post_process(all_findings, fp_config=cfg)
+    if raw_count != len(all_findings):
+        log.debug("Dedup removed %d duplicate finding(s)", raw_count - len(all_findings))
+
+    # Strip internal (underscore-prefixed) keys before findings reach reporters.
+    strip_internal_fields(all_findings)
+
+    _print_summary(all_findings, elapsed)
+    if chains:
+        print(f"  {C_MAGENTA}{C_BOLD}Attack chains  : {len(chains)}{C_RESET}", file=sys.stderr)
+        for c in chains:
+            print(f"    - [{c['risk']}] {c['chain']}", file=sys.stderr)
+        print(file=sys.stderr)
+    summary["module_stats"]  = module_stats
+    summary["module_errors"] = module_errors
+    summary["raw_findings"]  = raw_count
+    if module_errors:
+        print(f"  {C_RED}Module errors  : {len(module_errors)} "
+              f"({', '.join(module_errors)}){C_RESET}", file=sys.stderr)
+    _write_output(all_findings, args, chains=chains, summary=summary)
+
+    fail_on   = getattr(args, "fail_on", "high")
+    fail_sevs = _FAIL_SEVERITIES.get(fail_on, {"CRITICAL", "HIGH"})
+    return 1 if any(f.get("severity") in fail_sevs for f in all_findings) else 0
+
+
+def _default_output_base(target_url: str) -> str:
+    hostname = urlparse(target_url).hostname or "target"
+    hostname = hostname.replace(":", "_").replace("/", "_")
+    ts       = datetime.now().strftime("%Y%m%d_%H%M%S")
+    out_dir  = os.path.join(os.path.dirname(os.path.abspath(__file__)), "output")
+    os.makedirs(out_dir, exist_ok=True)
+    return os.path.join(out_dir, f"scan_{hostname}_{ts}")
+
+
+def _resolve_output_base(raw: str) -> str:
+    """
+    Resolve the -o value to an absolute base path inside output/.
+
+    Rules:
+    - Absolute path            -> use as-is (advanced override)
+    - Path with a directory    -> use as-is (user chose their own folder)
+    - Bare filename / no value -> always land in output/<name>
+    """
+    from pathlib import Path
+    p = Path(raw)
+    if p.is_absolute() or len(p.parts) > 1:
+        p.parent.mkdir(parents=True, exist_ok=True)
+        return str(p)
+    out_dir = Path(os.path.dirname(os.path.abspath(__file__))) / "output"
+    out_dir.mkdir(exist_ok=True)
+    return str(out_dir / p)
+
+
+def _write_output(
+    findings: list,
+    args: argparse.Namespace,
+    chains: Optional[list] = None,
+    summary: Optional[dict] = None,
+) -> None:
+    from reporter import JsonReporter, HtmlReporter, MarkdownReporter
+    base = _resolve_output_base(args.output) if args.output else _default_output_base(args.url)
+    data = {
+        "target":          args.url,
+        "modules":         args.modules,
+        "scanner_version": VERSION,
+        "timestamp":       datetime.now().isoformat(),
+        "total_findings":  len(findings),
+        "summary":         summary or {},
+        "attack_chains":   chains or [],
+        "findings":        findings,
+    }
+    # HTML is always generated
+    path = HtmlReporter().save(data, f"{base}.html")
+    log.info("%s[+] HTML  : %s%s", C_GREEN, path, C_RESET)
+    # Optional extras
+    if getattr(args, "json", False):
+        path = JsonReporter().save(data, f"{base}.json")
+        log.info("%s[+] JSON  : %s%s", C_GREEN, path, C_RESET)
+    if getattr(args, "markdown", False):
+        path = MarkdownReporter().save(data, f"{base}.md")
+        log.info("%s[+] MD    : %s%s", C_GREEN, path, C_RESET)
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="web-vuln-scanner",
+        description=(
+            "OWASP Web Top 10 (2021) - API Top 10 (2023) - AI Top 10 (2025)\n"
+            "AUTHORIZED TESTING ONLY"
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="""
+Modules:
+  headers  Security headers             (OWASP A05:2021)
+  info     Information disclosure       (OWASP A05:2021)
+  sqli     SQL Injection                (OWASP A03:2021)
+  xss      Cross-Site Scripting         (OWASP A03:2021)
+  bac      Broken Access Control / IDOR (OWASP A01:2021)
+  crypto   Cryptographic Failures       (OWASP A02:2021)
+  auth     Broken Authentication / JWT  (OWASP A07:2021)
+  ssrf     Server-Side Request Forgery  (OWASP A10:2021)
+  api      API Security Top 10 (2023)
+  ai       AI / LLM Top 10 (2025)
+
+Examples:
+  python main.py --url http://localhost:8080                              # -> output/scan_localhost_<ts>.html
+  python main.py --url http://target.com -o myreport                     # -> output/myreport.html
+  python main.py --url http://target.com -o myreport --json --markdown   # -> .html + .json + .md
+  python main.py --url http://dvwa.local --cookie "security=low; PHPSESSID=abc"
+  python main.py --url http://api.target.com --modules api,ai,ssrf
+  python main.py --url http://target.com --modules all --depth 3 --max-pages 100
+  python main.py --url http://target.com --proxy http://127.0.0.1:8080
+        """
+    )
+    parser.add_argument("--url", "-u", required=True,
+                        help="Target URL")
+    parser.add_argument("--modules", default="all",
+                        help=f"Comma-separated modules. Options: {','.join(ALL_MODULES)}")
+    parser.add_argument("--depth", type=int, default=2,
+                        help="Crawler depth (default: 2)")
+    parser.add_argument("--max-pages", type=int, default=50, dest="max_pages",
+                        help="Maximum pages to crawl (default: 50)")
+    parser.add_argument("--timeout", type=int, default=10,
+                        help="HTTP timeout in seconds (default: 10)")
+    parser.add_argument("--delay", type=float, default=0.0,
+                        help="Delay between requests in seconds (default: 0)")
+    parser.add_argument("--cookie",
+                        help="Session cookies (e.g. 'PHPSESSID=abc; role=admin')")
+    parser.add_argument("--header", action="append", metavar="NAME:VALUE",
+                        help="Extra HTTP header (repeatable)")
+    parser.add_argument("--proxy",
+                        help="HTTP/HTTPS proxy URL (e.g. http://127.0.0.1:8080)")
+    parser.add_argument("--threads", type=int, default=4,
+                        help=("Maximum modules run concurrently (default: 4, "
+                              f"max: {MAX_THREADS}; 1 = sequential). Each module's "
+                              "own requests stay sequential and honour --delay."))
+    parser.add_argument("-k", "--insecure", action="store_true", default=False,
+                        help=("Disable TLS certificate verification (e.g. for a "
+                              "local lab with a self-signed certificate). "
+                              "Off by default."))
+    parser.add_argument(
+        "-o", "--output",
+        metavar="NAME",
+        help=(
+            "Report base name, saved inside output/ (default: scan_<host>_<ts>). "
+            "Use a bare name like 'myreport' -> output/myreport.html. "
+            "Absolute or relative paths with directories are used as-is."
+        ),
+    )
+    parser.add_argument(
+        "--json",
+        action="store_true",
+        default=False,
+        help="Also save a JSON report alongside the HTML (output/<name>.json).",
+    )
+    parser.add_argument(
+        "--markdown",
+        action="store_true",
+        default=False,
+        help="Also save a Markdown report alongside the HTML (output/<name>.md).",
+    )
+    parser.add_argument("-v", "--verbose", action="store_true",
+                        help="Verbose output")
+    parser.add_argument("--fail-on",
+                        choices=["critical", "high", "medium", "none"],
+                        default="high",
+                        dest="fail_on",
+                        help=(
+                            "Exit code 1 threshold (default: high). "
+                            "Use 'none' to always exit 0 — suitable for "
+                            "audit-only CI steps where findings are reported "
+                            "but the pipeline must not be blocked."
+                        ))
+    parser.add_argument(
+        "-w", "--wordlist",
+        default=None,
+        metavar="PATH_OR_STRING",
+        help=(
+            "Custom payload source. Accepts: a .txt file path, a directory "
+            "(loads all *.txt inside), or a literal payload string. "
+            "Overrides OWASP-mapped defaults in data/ for all active modules. "
+            "Omit to use built-in data/<module>.txt files automatically."
+        ),
+    )
+    parser.add_argument("--version", action="version",
+                        version=f"%(prog)s {VERSION}")
+    return parser
+
+
+def main() -> int:
+    parser = build_parser()
+    args   = parser.parse_args()
+    configure_root(verbose=args.verbose)
+
+    if args.modules.lower() == "all":
+        args.modules = list(ALL_MODULES)
+    else:
+        args.modules = [m.strip().lower() for m in args.modules.split(",")]
+        invalid = set(args.modules) - set(ALL_MODULES)
+        if invalid:
+            log.error("Unknown modules: %s. Valid: %s", invalid, ALL_MODULES)
+            return 1
+
+    if args.insecure:
+        import urllib3
+        urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
+        log.warning("TLS certificate verification is DISABLED (--insecure)")
+    return run_scan(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
