@@ -57,6 +57,21 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   and genuinely hard to confirm from a single response — whereas `api`/`ai` confirm where the response
   directly shows the issue. The distribution is reported per module, not as an aggregate.
 
+  This synthetic corpus is a **regression fixture** that locks in classifier behaviour; it is not a
+  research result. The paper's evaluation will report per-module counts from live scans against a
+  known-vulnerable fixture, run separately.
+- **Phase 5 — optional advisory LLM finding verification (`core/llm_verifier.py`).** Off by default;
+  enable with `--llm-verify` or `llm_verify.enabled`. Reviews `suspected`/`unverified` findings via a
+  user-configured OpenAI-compatible endpoint (`base_url` + API-key env var; no key in config/source) and
+  records advisory fields (`llm_verdict`, `llm_confidence`, `llm_reasoning`, `llm_model`,
+  `llm_review_timestamp`). It is **not authoritative**: it never changes `verification_status` /
+  `verification_reason`, never promotes to confirmed, never deletes false positives, never creates chains.
+  No mandatory LLM SDK (HTTP via the existing `requests`, imported lazily and injectable for tests); zero
+  calls and no provider import when disabled. Before sending it removes headers/cookies/credentials,
+  scrubs secret-shaped content, truncates the excerpt and never sends the full body; evidence is framed as
+  untrusted data. Provider/validation errors are logged and skipped, never failing the scan. CLI
+  `--llm-verify`; config block under `llm_verify`. 24 tests. Suite 264 -> 288.
+
 ### Fixed
 - **CVSS scoring and attack-chain correlation now run.** `main.py` passes all findings through
   `core.result_collector.ResultCollector` (dedup + CVSS v3.1) and `core.attack_chain.AttackChainEngine`;

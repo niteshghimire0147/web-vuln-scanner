@@ -89,8 +89,8 @@ def classify_bac(f: dict) -> tuple:
     cwe = str(f.get("cwe_id", "")).upper()
     if "path traversal" in t or "directory traversal" in t or cwe == "CWE-22":
         return "confirmed", "System-file signature matched in captured response"
-    return "suspected", ("Divergence from baseline without sensitive-content confirmation "
-                         "(confirmed requires content-marker extraction - classifier out of scope)")
+    return "suspected", ("Single-response divergence; confirmation requires sensitive-content-marker "
+                         "extraction (out of scope)")
 
 
 def classify_api(f: dict) -> tuple:
@@ -100,8 +100,8 @@ def classify_api(f: dict) -> tuple:
     so both are suspected."""
     t = str(f.get("title", "")).lower()
     if "bola" in t or "broken object" in t:
-        return "suspected", ("Multiple object IDs returned data; cross-subject ownership not "
-                             "verified (confirmed requires multi-role testing - out of scope)")
+        return "suspected", ("Multiple object IDs returned data; confirmation requires a second "
+                             "identity (multi-role, deferred - out of scope this release)")
     if "without authentication" in t:
         return "confirmed", "Unauthenticated request returned structured data (observed)"
     if "cors" in t:

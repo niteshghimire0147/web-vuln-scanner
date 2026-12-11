@@ -829,6 +829,51 @@ A `verification_reason` accompanies every finding. Reports show the status
 scanner's confidence in its **own** evidence; it is not a severity rating and
 not independent proof of exploitability.
 
+## Optional LLM Finding Verification (bring-your-own provider)
+
+An optional, **operator-enabled** second opinion. When turned on, AWPTF sends a
+minimal, redacted summary of `suspected` / `unverified` findings to a
+user-configured, OpenAI-compatible endpoint and records the model's verdict
+**alongside** — never in place of — the scanner's own classification.
+
+- **Off by default.** Nothing is transmitted unless you enable it, and no
+  provider code is imported while it is off.
+- **Enable:** `--llm-verify` on the CLI, or `llm_verify.enabled: true` in config.
+- **Provider:** set `llm_verify.base_url` to your OpenAI-compatible endpoint and
+  put the key in the env var named by `llm_verify.api_key_env` (default
+  `LLM_VERIFY_API_KEY`). Keys are never read from config or source.
+
+```yaml
+llm_verify:
+  enabled: false
+  provider: openai_compatible
+  model: null
+  api_key_env: LLM_VERIFY_API_KEY
+  base_url: null                 # e.g. https://your-host/v1
+  max_findings: 50
+  apply_to: [suspected, unverified]
+  timeout_seconds: 30
+  excerpt_max_chars: 512
+```
+
+**Data sharing & privacy.** When enabled, a redacted per-finding summary leaves
+your machine and is sent to the endpoint you configure. Before sending, AWPTF
+removes response headers, cookies and credentials, scrubs secret-shaped content
+(Authorization/Bearer tokens, JWTs, API keys, `password=`/`token=` values, AWS
+key IDs), truncates the response excerpt (default 512 chars), and never sends the
+full response body. Finding evidence is framed as untrusted data in the prompt so
+that text captured from a target cannot act as instructions to the model.
+
+**Advisory only — not authoritative.** The LLM result is stored in separate
+fields (`llm_verdict`, `llm_confidence`, `llm_reasoning`, `llm_model`,
+`llm_review_timestamp`) and the scanner's evidence-based engine remains the
+source of truth. The reviewer **never** changes `verification_status` /
+`verification_reason`, never promotes a finding to `confirmed`, never deletes a
+false positive, and never creates an attack chain. Changing a finding's
+classification on the basis of an LLM verdict requires human review. Provider
+errors, timeouts, a missing key or an invalid response are logged and skipped —
+they never fail the scan.
+
 ## Fixed in 2.1.0 (in progress)
 
 | Area | Was | Now |

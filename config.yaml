@@ -37,6 +37,19 @@ false_positive:
     - "sqlite3"
     - "unclosed quotation"
 
+llm_verify:
+  enabled: false                 # advisory LLM review of findings; OFF by default
+  provider: openai_compatible
+  model: null
+  api_key_env: LLM_VERIFY_API_KEY  # API key is read from this env var, never stored here
+  base_url: null                 # user-supplied OpenAI-compatible endpoint
+  max_findings: 50
+  apply_to:
+    - suspected
+    - unverified
+  timeout_seconds: 30
+  excerpt_max_chars: 512         # redacted response excerpt cap sent to the provider
+
 output:
   format: "html"
   directory: "output"

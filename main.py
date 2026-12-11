@@ -45,6 +45,7 @@ from core.result_collector import ResultCollector, strip_internal_fields
 from core.attack_chain     import AttackChainEngine
 from core.scanner_engine   import run_jobs, JobResult
 from core.verification     import apply_verification_defaults, verification_counts
+from core.llm_verifier      import LLMVerifyConfig, LLMVerifier
 
 log = get_logger(__name__)
 
@@ -369,6 +370,15 @@ def run_scan(args: argparse.Namespace) -> int:
     # Strip internal (underscore-prefixed) keys before findings reach reporters.
     strip_internal_fields(all_findings)
 
+    # Optional, operator-enabled advisory LLM review (disabled by default).
+    # Adds llm_* fields only; never changes the scanner's own verification.
+    llm_cfg = LLMVerifyConfig.from_config(cfg, cli_enable=getattr(args, "llm_verify", False))
+    if llm_cfg.enabled:
+        reviewed = LLMVerifier(llm_cfg, logger=log).verify(all_findings)
+        if reviewed:
+            print(f"  {C_CYAN}LLM review     : {reviewed} finding(s) reviewed "
+                  f"(advisory — not authoritative){C_RESET}", file=sys.stderr)
+
     _print_summary(all_findings, elapsed)
     vc = summary.get("verification_counts", {})
     if all_findings:
@@ -505,6 +515,11 @@ Examples:
                         help=("Maximum modules run concurrently (default: 4, "
                               f"max: {MAX_THREADS}; 1 = sequential). Each module's "
                               "own requests stay sequential and honour --delay."))
+    parser.add_argument("--llm-verify", action="store_true", default=False, dest="llm_verify",
+                        help=("Enable the optional advisory LLM review of findings "
+                              "(off by default; also needs llm_verify.base_url and the "
+                              "API-key env var). Sends redacted finding evidence to a "
+                              "user-configured provider; never changes scanner verdicts."))
     parser.add_argument("-k", "--insecure", action="store_true", default=False,
                         help=("Disable TLS certificate verification (e.g. for a "
                               "local lab with a self-signed certificate). "
