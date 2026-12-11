@@ -49,7 +49,7 @@ def test_deterministic_modules_become_confirmed():
 
 
 def test_unknown_module_stays_unverified_with_reason():
-    findings = [_f(module="ai")]
+    findings = [_f(module="zzz_unclassified")]     # no classifier for this module
     apply_verification_defaults(findings)
     assert findings[0]["verification_status"] == "unverified"
     assert findings[0]["verification_reason"]        # reason filled in
@@ -71,7 +71,7 @@ def test_existing_suspected_is_preserved_even_for_deterministic_module():
 def test_counts_cover_all_categories():
     findings = [_f(status="confirmed", module="headers"),
                 _f(status="suspected", module="sqli"),
-                _f(module="ai")]
+                _f(module="zzz_unclassified")]
     apply_verification_defaults(findings)
     counts = verification_counts(findings)
     assert counts == {"confirmed": 1, "suspected": 1, "unverified": 1}
@@ -87,14 +87,14 @@ def test_post_process_assigns_status_to_every_finding():
          "module": "headers"},
         {"title": "B", "type": "crypto", "severity": "LOW", "url": "http://t/b",
          "module": "crypto"},
-        {"title": "C", "type": "ai", "severity": "LOW", "url": "http://t/c",
-         "module": "ai"},
+        {"title": "C", "type": "misc", "severity": "LOW", "url": "http://t/c",
+         "module": "zzz_unclassified"},
     ]
     scored, _, summary = main.post_process(findings)
     assert len(scored) == 3
     assert all(f.get("verification_status") in VERIFICATION_STATUSES for f in scored)
     assert summary["verification_counts"]["confirmed"] == 2   # headers + crypto
-    assert summary["verification_counts"]["unverified"] == 1  # ai
+    assert summary["verification_counts"]["unverified"] == 1  # unclassified module
 
 
 # ── Reporter integration (all three categories present) ──────────────────────

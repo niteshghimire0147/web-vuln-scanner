@@ -816,9 +816,11 @@ status, and nothing is silently dropped.
 
 | Status | Meaning | Assigned to (current build) |
 |---|---|---|
-| `confirmed` | The scanner directly observed the issue | `headers` and `crypto` (deterministic configuration checks); SQLi/XSS when the response body carries a DB-error signature / unencoded reflection |
-| `suspected` | An indicator exists but the evidence is inconclusive | SQLi/XSS where the body did not confirm (e.g. HTTP 500 without a DB-error signature, or an entity-encoded reflection) |
-| `unverified` | Response context is captured and shown, but no rule promotes it to confirmed/suspected for this class yet | `bac`, `ssrf`, `auth`, `api`, `ai`, `info` — each finding now carries its response context (status, allowlisted headers, body excerpt), but automated confirmation rules for them are future work (see Known Limitations) |
+| `confirmed` | The scanner directly observed the issue in recorded evidence | `headers`/`crypto` (deterministic); SQLi/XSS (DB-error signature / unencoded reflection); `info` validated file exposure; `ssrf` internal-resource signature; `auth` default-credential success; `bac` path-traversal signature; `api` CORS/verbose-error/no-auth/exposed-doc observations; `ai` injection reflection / echoed output / exposed artifact |
+| `suspected` | An indicator exists but the evidence is inconclusive, or the `confirmed` criterion needs capability this release excludes | SQLi/XSS inconclusive bodies; `bac` IDOR / forced-browsing / verb-tampering (divergence only); `api` BOLA (needs multi-role) and rate-limit absence; `auth` lockout/JWT/reset indicators; `ssrf` response anomalies; `ai` model-DoS |
+| `unverified` | No classifier applies (e.g. a finding class with no evidence-based rule) | Default fallback only |
+
+Per-module classification is **uneven by design** and reported per module, not hidden in an aggregate: some classes (headers, default-credential auth, CORS) verify cleanly from one response, while others (BAC authorization, BOLA) genuinely cannot be confirmed without a baseline/second identity — a capability deliberately out of scope this release. See the Phase 2.2 table in `CHANGELOG.md`.
 
 A `verification_reason` accompanies every finding. Reports show the status
 (HTML badge + legend, Markdown column + summary table, JSON fields
@@ -840,7 +842,7 @@ not independent proof of exploitability.
 | Area | Limitation |
 |---|---|
 | SQLi | Time-based probes are skipped whenever a payload list is loaded, and `data/sqli.txt` is loaded by default — so time-based detection does not run in a default scan. Time-based findings record only an absolute elapsed time (no baseline/delta), so they classify as `unverified` |
-| Verification coverage | All modules now **capture** response evidence, but only `headers`, `crypto`, `sqli` and `xss` currently **classify** as `confirmed`/`suspected`. `bac`, `ssrf`, `auth`, `api`, `ai` and `info` carry evidence yet stay `unverified`; evidence-based confirmation rules for them are future work |
+| BAC / BOLA confirmation | `bac` IDOR/forced-browsing/verb-tampering and `api` BOLA stay `suspected`: a `confirmed` verdict needs sensitive-content-marker extraction (BAC) or a second identity/baseline (BOLA), both out of scope this release. Reported honestly rather than inflated to `confirmed` |
 | Payload files | `data/lfi.txt`, `cmdi.txt`, `ssti.txt`, `xxe.txt` are not used by any module |
 | Crawling | Depth-limited; JavaScript-rendered SPAs (React, Vue, Angular) require supplemental tooling (Playwright/Selenium) |
 | XSS | Reflection-based detection only; DOM-based and stored XSS require runtime execution or two-phase retrieval |

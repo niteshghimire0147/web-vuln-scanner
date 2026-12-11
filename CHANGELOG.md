@@ -31,6 +31,31 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   explanation (title/url/verification_status per contributing finding). Rules without predicates behave
   exactly as before. The SSRF→cloud-metadata rule now requires real metadata content in the captured
   body, and the SQLi→auth-bypass rule requires a confirmed SQLi step.
+- **Phase 2.2 — per-module evidence classification.** `core/verification.py` adds classifiers for the
+  six modules that previously stayed `unverified` (`bac`, `ssrf`, `auth`, `api`, `ai`, `info`), applying
+  the Phase 2 table to the evidence captured in Phase 2.1. Classification only — no new requests or
+  probes; each classifier reads recorded fields (title/CWE/captured response). Two `confirmed` criteria
+  that would require new detection are carved out and kept `suspected` with a stated reason: BAC
+  non-traversal (needs sensitive-content-marker extraction) and API BOLA (needs multi-role / a second
+  identity). FP-set and deterministic statuses are preserved.
+
+  Representative per-module distribution (synthetic corpus; no live DVWA in CI), confirmed / suspected / unverified:
+
+  | module  | confirmed | suspected | unverified |
+  |---------|-----------|-----------|------------|
+  | headers | 2 | 0 | 0 |
+  | crypto  | 2 | 0 | 0 |
+  | sqli    | 1 | 1 | 0 |
+  | xss     | 1 | 1 | 0 |
+  | bac     | 1 | 3 | 0 |
+  | ssrf    | 2 | 1 | 0 |
+  | auth    | 1 | 4 | 0 |
+  | api     | 4 | 2 | 0 |
+  | ai      | 5 | 2 | 0 |
+
+  Reading: `bac` and `auth` skew to `suspected` by design — their findings are divergence/indicator-based
+  and genuinely hard to confirm from a single response — whereas `api`/`ai` confirm where the response
+  directly shows the issue. The distribution is reported per module, not as an aggregate.
 
 ### Fixed
 - **CVSS scoring and attack-chain correlation now run.** `main.py` passes all findings through

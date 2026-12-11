@@ -23,7 +23,6 @@ from modules.api_scanner import APIScanner
 from modules.broken_access_control import BrokenAccessControlScanner
 from modules.broken_auth_scanner import BrokenAuthScanner
 from core.result_collector import strip_internal_fields
-from core.verification import apply_verification_defaults
 
 T = "http://ev.local"
 
@@ -93,18 +92,18 @@ def test_auth_finding_captures_response_context():
     assert s.findings[0]["verification_status"] == "unverified"
 
 
-# ── Capture does not change classification; central classifier keeps it ──────
+# ── Capture itself does not classify (classification is Phase 2.2, later) ─────
 
 @rmock.activate
-def test_captured_context_stays_unverified_after_classifier():
+def test_capture_does_not_classify_finding():
     rmock.add(rmock.GET, f"{T}/view", body="root:x:0:0", status=200)
     s = BrokenAccessControlScanner(session=requests.Session(), target_url=T)
     s._check_path_traversal_param(f"{T}/view?file=a", "file")
     f = s.findings[0]
-    f["module"] = "bac"
-    apply_verification_defaults([f])
+    # Straight out of the module, before central classification, the finding is
+    # unverified — attach_response_context only adds evidence, never a status.
     assert f["verification_status"] == "unverified"
-    assert f["verification_reason"]        # reason recorded
+    assert _has_context(f)
 
 
 # ── Internal body is strippable before reporting ─────────────────────────────
