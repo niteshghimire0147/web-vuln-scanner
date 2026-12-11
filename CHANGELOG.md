@@ -115,6 +115,10 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   - **Exit codes** 0/1/2 (2 = authorization/config/import failure); scheduling returns the worst code.
   - +62 tests (suite 306 → 368, 1 skipped). SARIF ingestion uses the documented structural subset
     until the official schema is vendored.
+  - **Phase 7 follow-up (+5 tests, suite 368 → 373):** test-only hardening for three review items —
+    `--delta` reports an `--llm-promote` suspected→confirmed change as `verification_changed` end-to-end
+    (stubbed provider, no network); a profile missing `target` is rejected by the validator and exits 2;
+    the schedule's returned exit code is the worst across runs, not the last. No behaviour change.
 
 ### Fixed
 - **CVSS scoring and attack-chain correlation now run.** `main.py` passes all findings through

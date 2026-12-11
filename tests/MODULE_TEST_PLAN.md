@@ -91,3 +91,22 @@ New suites (mocked / fixtures only, no network):
   stop-on-config-failure, worst-exit-code).
 - `test_phase7_cli.py` — flag parsing, `--url` optional with `--automation`, bad profile → exit 2,
   `--schedule` without `--schedule-max-runs` → exit 2.
+
+### Phase 7 — follow-up confirmation tests
+
+Three review items, each turned into an explicit regression test (no network):
+
+- **Delta detects a verification-status change across runs** (`test_phase7_delta_promote.py`).
+  End-to-end: run 1 imports a `suspected` finding (heuristic only); run 2 re-runs the
+  same input with `--llm-promote` and a *stubbed* LLM provider that returns a
+  high-confidence `true_positive`, so the real promotion path flips the finding to
+  `confirmed`. The delta of run 2 vs. run 1 must report it as `verification_changed`
+  (count 1), never `unchanged`. This makes the paper's heuristic-only vs. +promotion
+  comparison automatic instead of a manual two-report diff.
+- **A profile with no `target` is rejected by the validator** — `test_missing_target_rejected`
+  (loader level, asserts a target-specific message) and `test_automation_missing_target_returns_2`
+  (CLI level, exit 2 with the rejection logged to stderr).
+- **The schedule reports the worst exit code across runs, not the last** —
+  `test_schedule_reports_worst_exit_code_not_last` (sequence `[1, 0]` → aggregate 1)
+  and `test_run_automation_returns_worst_exit_code` (exercises `main.run_automation`'s
+  aggregation, clean final run does not mask an earlier failure).

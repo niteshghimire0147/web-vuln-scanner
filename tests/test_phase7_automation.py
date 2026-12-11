@@ -66,6 +66,16 @@ def test_invalid_target_rejected():
         parse_profile(_profile(target="ftp://lab.test"), valid_modules=VALID_MODULES)
 
 
+def test_missing_target_rejected():
+    # A profile with no `target` key at all (everything else valid) is rejected
+    # by the validator with a clear, target-specific message.
+    bad = _profile()
+    del bad["profile"]["target"]
+    with pytest.raises(ProfileError) as ei:
+        parse_profile(bad, valid_modules=VALID_MODULES)
+    assert "target" in str(ei.value).lower()
+
+
 def test_unreasonable_resource_limits_rejected():
     bad = _profile()
     bad["profile"]["execution"]["threads"] = 9999
@@ -234,3 +244,21 @@ def test_worst_exit_code():
     assert worst_exit_code([0, 1, 0]) == 1
     assert worst_exit_code([0, 1, 2]) == 2
     assert worst_exit_code([0, 0]) == 0
+
+
+def test_schedule_reports_worst_exit_code_not_last(tmp_path):
+    # Run 1 finds something (exit 1); run 2 is clean (exit 0). The schedule keeps
+    # every outcome, and the aggregate the CLI returns is the WORST (1), not the
+    # last run's code (0) — so a clean final run never hides an earlier failure.
+    p = parse_profile(_profile(), valid_modules=VALID_MODULES)
+    seq = iter([1, 0])
+
+    def scan_fn(profile):
+        return ScanOutcome(exit_code=next(seq), report_ref="r.json", findings=[],
+                           summary={"severity_counts": {}, "verification_counts": {}})
+
+    runner = AutomationRunner(p, scan_fn, S.state_path(str(tmp_path)))
+    outs = run_schedule(runner, "15m", 2, sleep_fn=lambda s: None)
+    codes = [o.exit_code for o in outs]
+    assert codes == [1, 0]                       # last run was clean
+    assert worst_exit_code(codes) == 1           # but the reported code is the worst
