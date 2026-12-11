@@ -492,6 +492,7 @@ Options:
   -o, --output      Report base name saved in output/ (default: scan_<host>_<ts>)
   --json            Also save a JSON report  (output/<name>.json)
   --markdown        Also save a Markdown report (output/<name>.md)
+  --sarif           Also save a SARIF 2.1.0 report (output/<name>.sarif)
   -w, --wordlist    Custom payload: file path, folder, or literal string
   --fail-on         Exit code 1 threshold: critical / high / medium / none (default: high)
   -v, --verbose     Enable verbose progress output
@@ -584,6 +585,18 @@ python main.py -u https://staging.app.com --json --fail-on medium
 - name: Enforce Gate
   if: steps.scan.outcome == 'failure'
   run: echo "CRITICAL findings — review artifact" && exit 1
+```
+
+### SARIF → GitHub Code Scanning
+
+```yaml
+- name: Security Scan (SARIF)
+  run: python main.py --url ${{ vars.STAGING_URL }} --sarif -o scan --fail-on none
+
+- name: Upload SARIF
+  uses: github/codeql-action/upload-sarif@v3
+  with:
+    sarif_file: output/scan.sarif
 ```
 
 ---

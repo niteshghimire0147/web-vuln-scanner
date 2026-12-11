@@ -71,6 +71,15 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   scrubs secret-shaped content, truncates the excerpt and never sends the full body; evidence is framed as
   untrusted data. Provider/validation errors are logged and skipped, never failing the scan. CLI
   `--llm-verify`; config block under `llm_verify`. 24 tests. Suite 264 -> 288.
+- **Phase 6 — native SARIF 2.1.0 reporting (`reporter/sarif_reporter.py`).** `--sarif` writes
+  `output/<name>.sarif`: a single-run log with one `reportingDescriptor` per rule id, results mapping
+  severity → level (error/warning/note), and `properties` carrying CVSS, CWE, OWASP, MITRE,
+  verification status/reason, source and any advisory LLM fields. Findings are URL-level, so no source
+  `region` / line numbers are invented. Validated in tests against a vendored SARIF 2.1.0 structural
+  schema (`tests/fixtures/sarif-2.1.0.structural.schema.json`, a faithful subset of the official
+  requirements). SARIF generation does not mutate the data other reporters consume and does not change
+  HTML/JSON/Markdown output. README adds a `github/codeql-action/upload-sarif` snippet. 11 tests.
+  Suite 288 -> 299.
 
 ### Fixed
 - **CVSS scoring and attack-chain correlation now run.** `main.py` passes all findings through

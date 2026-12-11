@@ -438,7 +438,7 @@ def _write_output(
     chains: Optional[list] = None,
     summary: Optional[dict] = None,
 ) -> None:
-    from reporter import JsonReporter, HtmlReporter, MarkdownReporter
+    from reporter import JsonReporter, HtmlReporter, MarkdownReporter, SarifReporter
     base = _resolve_output_base(args.output) if args.output else _default_output_base(args.url)
     data = {
         "target":          args.url,
@@ -460,6 +460,9 @@ def _write_output(
     if getattr(args, "markdown", False):
         path = MarkdownReporter().save(data, f"{base}.md")
         log.info("%s[+] MD    : %s%s", C_GREEN, path, C_RESET)
+    if getattr(args, "sarif", False):
+        path = SarifReporter().save(data, f"{base}.sarif")
+        log.info("%s[+] SARIF : %s%s", C_GREEN, path, C_RESET)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -544,6 +547,12 @@ Examples:
         action="store_true",
         default=False,
         help="Also save a Markdown report alongside the HTML (output/<name>.md).",
+    )
+    parser.add_argument(
+        "--sarif",
+        action="store_true",
+        default=False,
+        help="Also save a SARIF 2.1.0 report (output/<name>.sarif) for GitHub Code Scanning / IDEs.",
     )
     parser.add_argument("-v", "--verbose", action="store_true",
                         help="Verbose output")
