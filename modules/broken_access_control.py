@@ -214,6 +214,7 @@ class BrokenAccessControlScanner(ScannerBase):
                 cwe_id="CWE-284",
                 url=url,
             ))
+            self.attach_response_context(self.findings[-1], resp)
 
     # ── IDOR ──────────────────────────────────────────────────────────────
 
@@ -286,6 +287,7 @@ class BrokenAccessControlScanner(ScannerBase):
                         parameter=param,
                         payload=str(delta),
                     ))
+                    self.attach_response_context(self.findings[-1], test_resp)
                     break  # One finding per parameter
 
     # ── Path Traversal ────────────────────────────────────────────────────
@@ -339,6 +341,7 @@ class BrokenAccessControlScanner(ScannerBase):
                         parameter=param,
                         payload=payload,
                     ))
+                    self.attach_response_context(self.findings[-1], resp)
                     return  # One finding per param
 
     # ── HTTP Verb Tampering ───────────────────────────────────────────────
@@ -391,4 +394,5 @@ class BrokenAccessControlScanner(ScannerBase):
                     cwe_id="CWE-284",
                     url=url,
                 ))
+                self.attach_response_context(self.findings[-1], resp)
                 break

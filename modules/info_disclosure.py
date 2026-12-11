@@ -123,6 +123,7 @@ class InfoDisclosureScanner(ScannerBase):
                         url=url,
                         cwe_id="CWE-538",
                     ))
+                    self.attach_response_context(self.findings[-1], resp)
 
                 elif resp.status_code == 403:
                     # Exists but forbidden — lower severity, only flag HIGH+ paths
@@ -140,6 +141,7 @@ class InfoDisclosureScanner(ScannerBase):
                             url=url,
                             cwe_id="CWE-538",
                         ))
+                        self.attach_response_context(self.findings[-1], resp)
 
             except requests.RequestException:
                 continue
@@ -238,6 +240,7 @@ class InfoDisclosureScanner(ScannerBase):
                             url=url,
                             cwe_id="CWE-209",
                         ))
+                        self.attach_response_context(self.findings[-1], resp)
                         break
             except requests.RequestException:
                 continue

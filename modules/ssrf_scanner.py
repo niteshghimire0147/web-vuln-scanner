@@ -175,6 +175,7 @@ class SSRFScanner(ScannerBase):
                         parameter=param,
                         payload=probe,
                     ))
+                    self.attach_response_context(self.findings[-1], resp)
                     return
 
             # Soft signal — response size differs significantly from baseline
@@ -211,6 +212,7 @@ class SSRFScanner(ScannerBase):
                     parameter=param,
                     payload=probe,
                 ))
+                self.attach_response_context(self.findings[-1], resp)
                 break
 
     def _check_header_ssrf(self) -> None:
@@ -257,4 +259,5 @@ class SSRFScanner(ScannerBase):
                         owasp_id="A10:2021",
                         cwe_id="CWE-918",
                     ))
+                    self.attach_response_context(self.findings[-1], resp)
                     break

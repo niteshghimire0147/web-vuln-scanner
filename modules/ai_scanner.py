@@ -362,6 +362,7 @@ class AIScanner(ScannerBase):
                     cwe_id="CWE-1104",
                     url=url,
                 ))
+                self.attach_response_context(self.findings[-1], resp)
 
     # ── LLM06: Sensitive Information Disclosure ────────────────────────────
 
@@ -492,6 +493,7 @@ class AIScanner(ScannerBase):
                     cwe_id="CWE-285",
                     url=url,
                 ))
+                self.attach_response_context(self.findings[-1], resp)
 
     # ── LLM10: Model Theft ─────────────────────────────────────────────────
 
@@ -550,6 +552,7 @@ class AIScanner(ScannerBase):
                         cwe_id="CWE-552",
                         url=url,
                     ))
+                    self.attach_response_context(self.findings[-1], resp)
 
     # ── General AI Header / Version Disclosure ────────────────────────────
 
@@ -594,6 +597,7 @@ class AIScanner(ScannerBase):
                         owasp_id="LLM06:2025",
                         cwe_id="CWE-200",
                     ))
+                    self.attach_response_context(self.findings[-1], resp)
                     break
 
     # ── Internal Helpers ──────────────────────────────────────────────────

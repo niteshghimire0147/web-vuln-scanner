@@ -818,7 +818,7 @@ status, and nothing is silently dropped.
 |---|---|---|
 | `confirmed` | The scanner directly observed the issue | `headers` and `crypto` (deterministic configuration checks); SQLi/XSS when the response body carries a DB-error signature / unencoded reflection |
 | `suspected` | An indicator exists but the evidence is inconclusive | SQLi/XSS where the body did not confirm (e.g. HTTP 500 without a DB-error signature, or an entity-encoded reflection) |
-| `unverified` | No automated verification evidence was captured for this class in this run | `bac`, `ssrf`, `auth`, `api`, `ai`, `info` — response-body confirmation for these is not wired yet (see Known Limitations) |
+| `unverified` | Response context is captured and shown, but no rule promotes it to confirmed/suspected for this class yet | `bac`, `ssrf`, `auth`, `api`, `ai`, `info` — each finding now carries its response context (status, allowlisted headers, body excerpt), but automated confirmation rules for them are future work (see Known Limitations) |
 
 A `verification_reason` accompanies every finding. Reports show the status
 (HTML badge + legend, Markdown column + summary table, JSON fields
@@ -839,7 +839,7 @@ not independent proof of exploitability.
 | Area | Limitation |
 |---|---|
 | SQLi | Time-based probes are skipped whenever a payload list is loaded, and `data/sqli.txt` is loaded by default — so time-based detection does not run in a default scan. Time-based findings record only an absolute elapsed time (no baseline/delta), so they classify as `unverified` |
-| Verification coverage | Only `headers`, `crypto`, `sqli` and `xss` currently produce `confirmed`/`suspected` statuses. `bac`, `ssrf`, `auth`, `api`, `ai` and `info` stay `unverified` until their already-fetched responses are wired into the verifier (a planned, non-probe evidence-capture step) |
+| Verification coverage | All modules now **capture** response evidence, but only `headers`, `crypto`, `sqli` and `xss` currently **classify** as `confirmed`/`suspected`. `bac`, `ssrf`, `auth`, `api`, `ai` and `info` carry evidence yet stay `unverified`; evidence-based confirmation rules for them are future work |
 | Payload files | `data/lfi.txt`, `cmdi.txt`, `ssti.txt`, `xxe.txt` are not used by any module |
 | Crawling | Depth-limited; JavaScript-rendered SPAs (React, Vue, Angular) require supplemental tooling (Playwright/Selenium) |
 | XSS | Reflection-based detection only; DOM-based and stored XSS require runtime execution or two-phase retrieval |

@@ -16,6 +16,13 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   marks deterministic modules (`headers`, `crypto`) confirmed, preserves FP labels, and leaves the rest
   `unverified` with a reason. Surfaced in HTML (badge + legend), Markdown (column + summary table), JSON
   (fields), and the stderr summary (`Confirmed N · Suspected M · Unverified K`). No new probes added.
+- **Phase 2.1 — existing-response evidence capture.** `broken_access_control`, `ssrf_scanner`,
+  `broken_auth_scanner`, `api_scanner`, `ai_scanner` and `info_disclosure` now attach the HTTP response
+  they already hold (status, allowlisted headers, body excerpt) to each finding via
+  `attach_response_context`. Evidence capture only — no new requests, probes or detection changes, and
+  classification is unchanged (these findings remain `unverified`; capture enables Phase 4 predicates and
+  richer reports). Findings built from derived strings (AI prompt replies, decoded JWTs) have no response
+  object and are left as-is.
 
 ### Fixed
 - **CVSS scoring and attack-chain correlation now run.** `main.py` passes all findings through

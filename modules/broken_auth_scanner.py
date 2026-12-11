@@ -174,6 +174,7 @@ class BrokenAuthScanner(ScannerBase):
                     parameter="username/password",
                     payload=f"{username}/{password}",
                 ))
+                self.attach_response_context(self.findings[-1], resp)
                 return  # Stop after first hit
 
     # ── Account Lockout ────────────────────────────────────────────────────
@@ -238,6 +239,7 @@ class BrokenAuthScanner(ScannerBase):
                 cwe_id="CWE-307",
                 url=login_url,
             ))
+            self.attach_response_context(self.findings[-1], resp)
 
     # ── Session Token Analysis ─────────────────────────────────────────────
 
@@ -404,3 +406,4 @@ class BrokenAuthScanner(ScannerBase):
                     cwe_id="CWE-640",
                     url=url,
                 ))
+                self.attach_response_context(self.findings[-1], resp)

@@ -159,6 +159,7 @@ class APIScanner(ScannerBase):
                     cwe_id="CWE-639",
                     url=url2,
                 ))
+                self.attach_response_context(self.findings[-1], r2)
                 break
 
     # ── API2: Broken Authentication ───────────────────────────────────────
@@ -222,6 +223,7 @@ class APIScanner(ScannerBase):
                     cwe_id="CWE-306",
                     url=endpoint,
                 ))
+                self.attach_response_context(self.findings[-1], resp_noauth)
 
     # ── API4: Unrestricted Resource Consumption ────────────────────────────
 
@@ -272,6 +274,7 @@ class APIScanner(ScannerBase):
                 cwe_id="CWE-770",
                 url=endpoint,
             ))
+            self.attach_response_context(self.findings[-1], resp)
 
     # ── API5: Broken Function Level Authorization ─────────────────────────
 
@@ -324,6 +327,7 @@ class APIScanner(ScannerBase):
                             cwe_id="CWE-285",
                             url=url,
                         ))
+                        self.attach_response_context(self.findings[-1], resp)
                         break
 
     # ── API8: Security Misconfiguration ───────────────────────────────────
@@ -375,6 +379,7 @@ class APIScanner(ScannerBase):
                     cwe_id="CWE-942",
                     url=endpoint,
                 ))
+                self.attach_response_context(self.findings[-1], resp)
                 break
 
             if acao == origin and origin in ("https://evil.com",
@@ -400,6 +405,7 @@ class APIScanner(ScannerBase):
                     cwe_id="CWE-942",
                     url=endpoint,
                 ))
+                self.attach_response_context(self.findings[-1], resp)
                 break
 
     def _test_api8_verbose_errors(self, endpoint: str) -> None:
@@ -450,6 +456,7 @@ class APIScanner(ScannerBase):
                     cwe_id="CWE-209",
                     url=endpoint,
                 ))
+                self.attach_response_context(self.findings[-1], resp)
                 break
 
     # ── API9: Improper Inventory Management ───────────────────────────────
@@ -507,6 +514,7 @@ class APIScanner(ScannerBase):
                     cwe_id="CWE-200",
                     url=url,
                 ))
+                self.attach_response_context(self.findings[-1], resp)
 
         # Check for deprecated / shadow API versions
         for path in DEPRECATED_VERSIONS:
@@ -539,6 +547,7 @@ class APIScanner(ScannerBase):
                     cwe_id="CWE-1059",
                     url=url,
                 ))
+                self.attach_response_context(self.findings[-1], resp)
 
     # ── Internal: Endpoint Discovery ──────────────────────────────────────
 
