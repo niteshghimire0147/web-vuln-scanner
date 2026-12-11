@@ -80,6 +80,17 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   requirements). SARIF generation does not mutate the data other reporters consume and does not change
   HTML/JSON/Markdown output. README adds a `github/codeql-action/upload-sarif` snippet. 11 tests.
   Suite 288 -> 299.
+- **LLM promotion mode (opt-in, default off).** `--llm-promote` / `llm_verify.promote` lets a
+  high-confidence advisory verdict change the authoritative status (`true_positive`≥0.7 → `confirmed`;
+  `false_positive`≥0.7 → `false_positive: true`), recording `verification_status_before_llm` and
+  `llm_promoted` for audit. Advisory-only remains the default so the deterministic taxonomy stays
+  reproducible; both conditions are directly comparable. +7 tests (suite 306, 1 skipped).
+- Renamed the finding `source` default `scanner` → `native` (external-import sources will be distinct;
+  Phase 7 dedup depends on it). `cvss.source` (preset provenance) is unrelated and unchanged.
+- SARIF: `endTimeUtc` now emits a UTC `Z` timestamp; added an official-schema validation test
+  (`tests/test_phase6_sarif.py::test_sarif_validates_against_official_schema`) that runs once
+  `tests/fixtures/sarif-2.1.0.official.schema.json` is present. Until then, validation is against the
+  **structural subset** only — this limitation stays explicit.
 
 ### Fixed
 - **CVSS scoring and attack-chain correlation now run.** `main.py` passes all findings through

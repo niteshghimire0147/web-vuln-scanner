@@ -887,6 +887,16 @@ classification on the basis of an LLM verdict requires human review. Provider
 errors, timeouts, a missing key or an invalid response are logged and skipped —
 they never fail the scan.
 
+**Promotion mode (opt-in, default off).** `--llm-promote` (or `llm_verify.promote:
+true`, which implies the reviewer is enabled) lets a high-confidence verdict change
+the authoritative status: `true_positive` with confidence ≥ 0.7 → `confirmed`;
+`false_positive` with confidence ≥ 0.7 → the finding is flagged
+(`false_positive: true`). The pre-promotion status is kept in
+`verification_status_before_llm` and `llm_promoted: true` is set, so every change
+is auditable and reversible. Leaving it off keeps the deterministic verification
+taxonomy fully reproducible; the two modes (advisory-only vs. promotion) can be
+compared directly.
+
 ## Fixed in 2.1.0 (in progress)
 
 | Area | Was | Now |

@@ -49,6 +49,8 @@ llm_verify:
     - unverified
   timeout_seconds: 30
   excerpt_max_chars: 512         # redacted response excerpt cap sent to the provider
+  promote: false                 # opt-in: let a high-confidence verdict change verification_status
+  promote_confidence: 0.7        # minimum confidence for promotion
 
 output:
   format: "html"

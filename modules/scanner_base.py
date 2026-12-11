@@ -106,7 +106,7 @@ class ScannerBase(ABC):
             # claim; modules / FP filter / the central classifier upgrade it.
             "verification_status": "unverified",
             "verification_reason": "",
-            "source": "scanner",
+            "source": "native",
         }
 
     def _log(self, msg: str) -> None:

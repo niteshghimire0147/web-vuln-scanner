@@ -30,7 +30,7 @@ def test_finding_factory_defaults_to_unverified():
                    recommendation="", owasp_id="A05:2021")
     assert f["verification_status"] == "unverified"
     assert f["verification_reason"] == ""
-    assert f["source"] == "scanner"
+    assert f["source"] == "native"
 
 
 # ── Central classifier ──────────────────────────────────────────────────────

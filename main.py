@@ -372,12 +372,17 @@ def run_scan(args: argparse.Namespace) -> int:
 
     # Optional, operator-enabled advisory LLM review (disabled by default).
     # Adds llm_* fields only; never changes the scanner's own verification.
-    llm_cfg = LLMVerifyConfig.from_config(cfg, cli_enable=getattr(args, "llm_verify", False))
+    llm_cfg = LLMVerifyConfig.from_config(
+        cfg,
+        cli_enable=getattr(args, "llm_verify", False),
+        cli_promote=getattr(args, "llm_promote", False),
+    )
     if llm_cfg.enabled:
         reviewed = LLMVerifier(llm_cfg, logger=log).verify(all_findings)
         if reviewed:
+            mode = "advisory + PROMOTION" if llm_cfg.promote else "advisory — not authoritative"
             print(f"  {C_CYAN}LLM review     : {reviewed} finding(s) reviewed "
-                  f"(advisory — not authoritative){C_RESET}", file=sys.stderr)
+                  f"({mode}){C_RESET}", file=sys.stderr)
 
     _print_summary(all_findings, elapsed)
     vc = summary.get("verification_counts", {})
@@ -523,6 +528,11 @@ Examples:
                               "(off by default; also needs llm_verify.base_url and the "
                               "API-key env var). Sends redacted finding evidence to a "
                               "user-configured provider; never changes scanner verdicts."))
+    parser.add_argument("--llm-promote", action="store_true", default=False, dest="llm_promote",
+                        help=("Opt-in: allow a high-confidence LLM verdict (>=0.7) to change the "
+                              "authoritative verification_status (true_positive->confirmed, "
+                              "false_positive->flagged). Implies --llm-verify. Off by default; "
+                              "the prior status is recorded for audit."))
     parser.add_argument("-k", "--insecure", action="store_true", default=False,
                         help=("Disable TLS certificate verification (e.g. for a "
                               "local lab with a self-signed certificate). "

@@ -66,7 +66,7 @@ class SarifReporter:
                 "severity": sev,
                 "verification_status": f.get("verification_status", "unverified"),
                 "verification_reason": reason,
-                "source": f.get("source", "scanner"),
+                "source": f.get("source", "native"),
                 "owasp": f.get("owasp_id", ""),
                 "cwe": f.get("cwe_id", ""),
                 "module": f.get("module", ""),
@@ -114,8 +114,8 @@ class SarifReporter:
                 },
                 "invocations": [{
                     "executionSuccessful": True,
-                    "endTimeUtc": (data.get("generated_at") or data.get("timestamp")
-                                   or datetime.now(timezone.utc).isoformat()),
+                    # SARIF endTimeUtc must be a UTC date-time with a trailing Z.
+                    "endTimeUtc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
                 }],
                 "results": results,
             }],

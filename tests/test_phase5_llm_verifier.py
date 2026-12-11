@@ -246,6 +246,72 @@ def test_review_does_not_change_verification_fields():
     assert f["llm_verdict"] == "false_positive"
 
 
+# ── Promotion mode (opt-in, default off) ─────────────────────────────────────
+
+def test_promotion_off_by_default_does_not_change_status():
+    poster = _Poster(content='{"verdict":"true_positive","confidence":0.95,"reasoning":"x"}')
+    f = _finding(status="suspected")
+    LLMVerifier(_cfg(), http_post=poster).verify([f])       # promote defaults False
+    assert f["verification_status"] == "suspected"
+    assert "llm_promoted" not in f
+
+
+def test_promotion_true_positive_high_confidence_promotes():
+    poster = _Poster(content='{"verdict":"true_positive","confidence":0.9,"reasoning":"x"}')
+    f = _finding(status="suspected", verification_reason="heuristic")
+    LLMVerifier(_cfg(promote=True), http_post=poster).verify([f])
+    assert f["verification_status"] == "confirmed"
+    assert f["verification_status_before_llm"] == "suspected"
+    assert f["llm_promoted"] is True
+    assert "LLM advisory" in f["verification_reason"]
+
+
+def test_promotion_respects_confidence_threshold():
+    poster = _Poster(content='{"verdict":"true_positive","confidence":0.5,"reasoning":"x"}')
+    f = _finding(status="suspected")
+    LLMVerifier(_cfg(promote=True), http_post=poster).verify([f])
+    assert f["verification_status"] == "suspected"          # 0.5 < 0.7
+    assert "llm_promoted" not in f
+
+
+def test_promotion_false_positive_flags_finding():
+    poster = _Poster(content='{"verdict":"false_positive","confidence":0.85,"reasoning":"x"}')
+    f = _finding(status="suspected")
+    LLMVerifier(_cfg(promote=True), http_post=poster).verify([f])
+    assert f["false_positive"] is True
+    assert f["llm_promoted"] is True
+    assert f["verification_status"] == "suspected"          # status not raised
+    assert f["verification_status_before_llm"] == "suspected"
+
+
+def test_promotion_uncertain_never_promotes():
+    poster = _Poster(content='{"verdict":"uncertain","confidence":0.99,"reasoning":"x"}')
+    f = _finding(status="unverified")
+    LLMVerifier(_cfg(promote=True), http_post=poster).verify([f])
+    assert f["verification_status"] == "unverified"
+    assert "llm_promoted" not in f
+
+
+def test_promote_flag_implies_enabled_in_config():
+    class _C:
+        def get(self, k, d=None):
+            return d
+    cfg = LLMVerifyConfig.from_config(_C(), cli_promote=True)
+    assert cfg.promote is True and cfg.enabled is True
+
+
+def test_cli_llm_promote_parses_and_implies_verify():
+    import main
+    args = main.build_parser().parse_args(["-u", "http://x", "--llm-promote"])
+    assert args.llm_promote is True
+
+    class _C:
+        def get(self, k, d=None):
+            return d
+    cfg = LLMVerifyConfig.from_config(_C(), cli_promote=args.llm_promote)
+    assert cfg.enabled is True and cfg.promote is True
+
+
 def test_llm_fields_serialize_cleanly():
     poster = _Poster()
     f = _finding()

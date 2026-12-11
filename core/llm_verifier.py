@@ -31,6 +31,7 @@ from typing import Callable, Optional
 
 VALID_VERDICTS = ("true_positive", "false_positive", "uncertain")
 MAX_REASONING_CHARS = 2000
+_PROMOTE_CONFIDENCE = 0.7
 _DEFAULT_EXCERPT_CHARS = 512
 _MAX_PAYLOAD_CHARS = 200
 
@@ -69,10 +70,17 @@ class LLMVerifyConfig:
     apply_to:        tuple = ("suspected", "unverified")
     timeout_seconds: int = 30
     excerpt_chars:   int = _DEFAULT_EXCERPT_CHARS
+    # Promotion mode (opt-in, default off). When on, a high-confidence advisory
+    # verdict MAY change the authoritative verification_status. Off by default so
+    # the deterministic taxonomy stays reproducible.
+    promote:            bool = False
+    promote_confidence: float = _PROMOTE_CONFIDENCE
 
     @classmethod
-    def from_config(cls, cfg: object, cli_enable: bool = False) -> "LLMVerifyConfig":
-        """Build from a Config-like object (dotted .get). CLI flag forces enable."""
+    def from_config(cls, cfg: object, cli_enable: bool = False,
+                    cli_promote: bool = False) -> "LLMVerifyConfig":
+        """Build from a Config-like object (dotted .get). The CLI flags force
+        enable / promote; promotion implies the reviewer is enabled."""
         def g(key, default):
             try:
                 return cfg.get(key, default)
@@ -81,8 +89,9 @@ class LLMVerifyConfig:
         apply_to = g("llm_verify.apply_to", ["suspected", "unverified"])
         if isinstance(apply_to, str):
             apply_to = [apply_to]
+        promote = bool(cli_promote or g("llm_verify.promote", False))
         return cls(
-            enabled=bool(cli_enable or g("llm_verify.enabled", False)),
+            enabled=bool(cli_enable or cli_promote or g("llm_verify.enabled", False)),
             provider=g("llm_verify.provider", "openai_compatible"),
             model=g("llm_verify.model", None),
             api_key_env=g("llm_verify.api_key_env", "LLM_VERIFY_API_KEY"),
@@ -91,6 +100,8 @@ class LLMVerifyConfig:
             apply_to=tuple(apply_to),
             timeout_seconds=int(g("llm_verify.timeout_seconds", 30)),
             excerpt_chars=int(g("llm_verify.excerpt_max_chars", _DEFAULT_EXCERPT_CHARS)),
+            promote=promote,
+            promote_confidence=float(g("llm_verify.promote_confidence", _PROMOTE_CONFIDENCE)),
         )
 
 
@@ -229,8 +240,35 @@ class LLMVerifier:
             finding["llm_reasoning"] = result["reasoning"]
             finding["llm_model"] = self.config.model or "unspecified"
             finding["llm_review_timestamp"] = datetime.now(timezone.utc).isoformat()
+            if self.config.promote:
+                self._maybe_promote(finding, result)
             reviewed += 1
         return reviewed
+
+    def _maybe_promote(self, finding: dict, result: dict) -> None:
+        """Opt-in: let a high-confidence verdict change the authoritative status.
+
+        Records the pre-promotion status (``verification_status_before_llm``) and
+        sets ``llm_promoted`` so the change is auditable and reversible.
+        """
+        verdict = result["verdict"]
+        confidence = result["confidence"]
+        if confidence < self.config.promote_confidence:
+            return
+        if verdict == "true_positive" and finding.get("verification_status") != "confirmed":
+            finding["verification_status_before_llm"] = finding.get("verification_status")
+            finding["verification_status"] = "confirmed"
+            finding["verification_reason"] = (
+                f"Promoted to confirmed by LLM advisory (confidence {confidence:.2f}); "
+                f"prior: {finding.get('verification_reason', '')}").strip()
+            finding["llm_promoted"] = True
+        elif verdict == "false_positive":
+            finding["verification_status_before_llm"] = finding.get("verification_status")
+            finding["false_positive"] = True
+            finding["verification_reason"] = (
+                f"Marked false-positive by LLM advisory (confidence {confidence:.2f}); "
+                f"prior: {finding.get('verification_reason', '')}").strip()
+            finding["llm_promoted"] = True
 
     # ── Provider call ────────────────────────────────────────────────────────
 

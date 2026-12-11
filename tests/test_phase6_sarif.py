@@ -31,7 +31,7 @@ def _finding(title, sev, **kw):
     d = {"title": title, "type": title, "severity": sev, "url": "http://t/x",
          "owasp_id": "A03:2021", "cwe_id": "CWE-89",
          "verification_status": "suspected", "verification_reason": "heuristic",
-         "source": "scanner"}
+         "source": "native"}
     d.update(kw)
     return d
 
@@ -136,6 +136,31 @@ def test_pipeline_output_is_valid_sarif():
     assert "secret body" not in json.dumps(doc)   # internal body never leaks
     statuses = {r["properties"]["verification_status"] for r in doc["runs"][0]["results"]}
     assert "confirmed" in statuses
+
+
+_OFFICIAL_SCHEMA_PATH = os.path.join(os.path.dirname(__file__), "fixtures",
+                                     "sarif-2.1.0.official.schema.json")
+
+
+@pytest.mark.skipif(not os.path.exists(_OFFICIAL_SCHEMA_PATH),
+                    reason="official SARIF 2.1.0 schema not vendored "
+                           "(drop sarif-2.1.0.official.schema.json into tests/fixtures/)")
+def test_sarif_validates_against_official_schema():
+    """Full-spec validation. Runs only when the official schema file is present;
+    until then the structural-subset tests above apply (documented limitation)."""
+    with open(_OFFICIAL_SCHEMA_PATH, encoding="utf-8") as fh:
+        official = json.load(fh)
+    findings = [
+        _finding("SQL Injection", "CRITICAL", verification_status="confirmed",
+                 cvss={"cvss_score": 9.8, "vector_string": "CVSS:3.1/x"}),
+        _finding("Missing Header", "MEDIUM", owasp_id="A05:2021", cwe_id="CWE-693"),
+        _finding("Info", "LOW", verification_status="unverified"),
+    ]
+    doc = SarifReporter().build(_data(findings))
+    validator_cls = jsonschema.validators.validator_for(official)
+    validator = validator_cls(official, format_checker=jsonschema.FormatChecker())
+    errors = sorted(validator.iter_errors(doc), key=lambda e: list(e.path))
+    assert not errors, "; ".join(f"{list(e.path)}: {e.message}" for e in errors[:5])
 
 
 def test_cli_has_sarif_flag():
