@@ -181,11 +181,52 @@ def test_manager_503_is_service_error_not_backoff():
     assert mgr.summary()["confirmed_events"] == 0
 
 
-def test_manager_suspected_403_escalates_to_pause():
+def test_manager_403_does_not_pause():
+    # v2.1.1: 403 is the expected response to probing and must NEVER auto-pause.
     mgr, _ = _mgr(maximum_retries=2)
-    for _ in range(3):
+    for _ in range(6):
         mgr.record("h", RateLimitSignal(kind=SUSPECTED, status=403))
-    assert mgr.is_paused("h")
+    assert not mgr.is_paused("h")
+
+
+def test_autopause_only_on_server_ratelimit():
+    # 4x HTTP 403 -> NO pause (not a rate-limit signal)
+    m1, _ = _mgr(maximum_retries=3)
+    for _ in range(4):
+        m1.record("h", RateLimitSignal(kind=SUSPECTED, status=403))
+    assert not m1.is_paused("h")
+
+    # 4x HTTP 429 -> pause (exceeds maximum_retries=3)
+    m2, _ = _mgr(maximum_retries=3)
+    for _ in range(4):
+        m2.record("h", RateLimitSignal(kind=CONFIRMED, status=429))
+    assert m2.is_paused("h")
+
+    # HTTP 503 WITH Retry-After -> pause (server-requested restriction, past threshold)
+    m3, _ = _mgr(maximum_retries=3)
+    for _ in range(4):
+        m3.record("h", RateLimitSignal(kind=CONFIRMED, status=503, retry_after=30.0))
+    assert m3.is_paused("h")
+
+    # bare HTTP 503 (no Retry-After) -> NO pause (service error, not throttling)
+    m4, _ = _mgr(maximum_retries=3)
+    for _ in range(6):
+        m4.record("h", RateLimitSignal(kind=SERVICE_ERROR, status=503))
+    assert not m4.is_paused("h")
+
+    # Retry-After on a non-429/503 status (e.g. 403) -> honored as backoff, never pauses
+    m5, _ = _mgr(maximum_retries=3)
+    for _ in range(6):
+        m5.record("h", RateLimitSignal(kind=CONFIRMED, status=403, retry_after=5.0))
+    assert not m5.is_paused("h")
+
+
+def test_repeated_timeouts_do_not_pause():
+    # v2.1.1: timeouts are network events, not rate-limit signals -> never pause.
+    mgr, _ = _mgr(maximum_retries=2)
+    for _ in range(6):
+        mgr.record_network("h", "timeout")
+    assert not mgr.is_paused("h")
 
 
 def test_manager_events_are_redacted():

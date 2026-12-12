@@ -3,12 +3,20 @@ crawler.py — Web crawler that extracts URLs and HTML forms from a target site.
 
 Used by scanner modules to build a list of endpoints and form inputs to test.
 """
+import sys
 import time
 from typing import List, Set, Tuple
 from urllib.parse import urljoin, urlparse
 
 import requests
 from bs4 import BeautifulSoup
+
+# v2.1.1 fix: path/query-key tokens that denote a session-terminating endpoint. The
+# crawler never follows these, so it does not log itself out before endpoint-level
+# modules (sqli/xss/bac/ssrf) run against authenticated, discovered endpoints. A token
+# appearing only in a parameter VALUE (e.g. /search?q=logout) does not match.
+_LOGOUT_TOKENS = ("logout", "log-out", "logoff", "signout", "sign-out",
+                  "session/destroy", "exit")
 
 
 class WebCrawler:
@@ -48,6 +56,7 @@ class WebCrawler:
         """
         visited: Set[str] = set()
         forms: List[dict] = []
+        skipped_logout: Set[str] = set()
         queue = [(self.base_url, 0)]
 
         while queue and len(visited) < self.max_pages:
@@ -78,6 +87,13 @@ class WebCrawler:
                 # Same-origin only, no fragments
                 if parsed.netloc == self._base_host and parsed.scheme in ("http", "https"):
                     clean = abs_url.split("#")[0]
+                    # v2.1.1: never follow session-terminating URLs (logout etc.).
+                    if self._is_logout_url(parsed):
+                        if self.verbose and clean not in skipped_logout:
+                            skipped_logout.add(clean)
+                            print(f"  [CRAWL] skip session-terminating URL: {clean}",
+                                  file=sys.stderr)
+                        continue
                     if clean not in visited:
                         queue.append((clean, depth + 1))
 
@@ -101,6 +117,20 @@ class WebCrawler:
                 })
 
         return visited, forms
+
+    def _is_logout_url(self, parsed) -> bool:
+        """True if the URL path, or a query-parameter NAME, denotes a session-terminating
+        endpoint. A token appearing only in a parameter VALUE does not match, so links like
+        /search?q=logout are still followed."""
+        path = (parsed.path or "").lower()
+        if any(tok in path for tok in _LOGOUT_TOKENS):
+            return True
+        if parsed.query:
+            for part in parsed.query.split("&"):
+                key = part.split("=", 1)[0].lower()
+                if any(tok in key for tok in _LOGOUT_TOKENS):
+                    return True
+        return False
 
     def extract_url_params(self, urls: Set[str]) -> List[dict]:
         """

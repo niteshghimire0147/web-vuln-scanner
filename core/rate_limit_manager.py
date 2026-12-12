@@ -353,40 +353,50 @@ class RateLimitManager:
         if wait > 0:
             self._sleep(wait)
 
+    @staticmethod
+    def _pause_eligible(signal: RateLimitSignal) -> bool:
+        """v2.1.1: only a genuine server rate-limit signal may auto-pause a host — HTTP
+        429, or HTTP 503 accompanied by a Retry-After header. A 403/401, a bare 503, a
+        Retry-After on any other status, and repeated timeouts are NOT pause triggers
+        (403 in particular is the expected response to probing /admin, /.env, /.git, …)."""
+        return signal.status == 429 or (signal.status == 503 and signal.retry_after is not None)
+
     def record(self, host: str, signal: RateLimitSignal) -> None:
         """Update per-host state from a classified response signal."""
         if not self.config.enabled or signal is None or signal.kind == NONE:
             return
         with self._lock:
             st = self._hosts.setdefault(host, _HostState())
+            # Honor a server Retry-After as a backoff hint on ANY signal that carries one,
+            # regardless of status — but only pause-eligible signals can auto-pause.
+            if signal.retry_after is not None and self.config.respect_retry_after:
+                st.pending_wait = signal.retry_after
+                st.had_failure = True
             if signal.kind == CONFIRMED:
-                st.block_count += 1
-                st.backoff_attempt += 1
                 st.had_failure = True
-                if signal.retry_after is not None and self.config.respect_retry_after:
-                    st.pending_wait = signal.retry_after
+                if signal.retry_after is None:
+                    st.backoff_attempt += 1          # bare 429 → exponential backoff
                 self._add_event_locked(host, CONFIRMED, signal)
-                if self.config.auto_pause and st.block_count > self.config.maximum_retries:
-                    self._pause_locked(host, st,
-                                       f"{st.block_count} confirmed rate-limit events "
-                                       f"exceed maximum_retries={self.config.maximum_retries}")
+                if self.config.auto_pause and self._pause_eligible(signal):
+                    st.block_count += 1
+                    if st.block_count > self.config.maximum_retries:
+                        self._pause_locked(host, st,
+                                           f"{st.block_count} server rate-limit signals "
+                                           f"(HTTP {signal.status}) exceed "
+                                           f"maximum_retries={self.config.maximum_retries}")
             elif signal.kind == SUSPECTED:
+                # v2.1.1: 403/401 are expected during probing — recorded for transparency,
+                # but they never back off and never pause (not a rate-limit signal).
                 st.suspected_count += 1
-                st.backoff_attempt += 1
-                st.had_failure = True
                 self._add_event_locked(host, SUSPECTED, signal)
-                if self.config.auto_pause and st.suspected_count > self.config.maximum_retries:
-                    self._pause_locked(host, st,
-                                       f"{st.suspected_count} suspected-blocking events "
-                                       f"exceed maximum_retries={self.config.maximum_retries}")
             elif signal.kind == SERVICE_ERROR:
-                # A 503 without rate-limit evidence is a service error, not throttling,
-                # and never a vulnerability. Recorded for transparency; no backoff.
+                # Bare 503: service error, not throttling, never a pause trigger.
                 self._add_event_locked(host, SERVICE_ERROR, signal)
 
     def record_network(self, host: str, kind: str) -> None:
-        """Record a transport-level event (timeout/reset). Repeated timeouts escalate
-        to suspected throttling; a reset is a network event, never a vulnerability."""
+        """Record a transport-level event (timeout/reset). v2.1.1: these are network
+        events only — they are recorded for diagnostics but never auto-pause the host
+        (only HTTP 429 / 503+Retry-After do)."""
         if not self.config.enabled:
             return
         with self._lock:
@@ -394,20 +404,8 @@ class RateLimitManager:
             st.had_failure = True
             if kind == "timeout":
                 st.timeout_count += 1
-                self._add_event_locked(host, NETWORK,
-                                       RateLimitSignal(kind=NETWORK, reason="timeout"))
-                if st.timeout_count > self.config.maximum_retries:
-                    st.suspected_count += 1
-                    st.backoff_attempt += 1
-                    self._add_event_locked(
-                        host, SUSPECTED,
-                        RateLimitSignal(kind=SUSPECTED,
-                                        reason="repeated timeouts (possible throttling)"))
-                    if self.config.auto_pause:
-                        self._pause_locked(host, st, "repeated timeouts (possible throttling)")
-            else:  # reset / other transport failure
-                self._add_event_locked(host, NETWORK,
-                                       RateLimitSignal(kind=NETWORK, reason=str(kind)))
+            self._add_event_locked(host, NETWORK,
+                                   RateLimitSignal(kind=NETWORK, reason=str(kind)))
 
     def note_success(self, host: str) -> None:
         """A successful response: recover politely — reset the active backoff and any

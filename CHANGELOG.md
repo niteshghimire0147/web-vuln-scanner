@@ -7,6 +7,29 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 _Nothing yet._
 
+## [2.1.1] - 2026-12-12
+
+Narrow bug-fix release. Two behavioural defects found during the DVWA laboratory evaluation
+of v2.1.0 are fixed so the released scanner actually exercises its injection-detection
+capability on authenticated targets. No new flags, modules, or detection-logic changes.
+
+### Fixed
+- **Crawler no longer follows logout paths.** The crawler skips same-origin URLs whose path
+  (or a query-parameter *name*) matches `logout`, `log-out`, `logoff`, `signout`, `sign-out`,
+  `session/destroy` or `exit` (case-insensitive); a token appearing only in a parameter *value*
+  (e.g. `/search?q=logout`) is still followed. Previously the crawler followed `logout.php` and
+  de-authenticated its own session before the endpoint-level modules (sqli/xss/bac/ssrf) ran, so
+  authenticated endpoints were never tested. Skips are logged once per URL to stderr at `-v`.
+- **Auto-pause no longer triggers on 403.** The rate-limit manager auto-pauses a host only on a
+  genuine server rate-limit signal — HTTP 429, or HTTP 503 with a `Retry-After` header. HTTP
+  403/401, a bare 503, a `Retry-After` on any other status, and repeated timeouts no longer
+  pause (403 is the expected response to probing `/admin`, `/.env`, `/.git`, …). A `Retry-After`
+  on any response is still honoured as a backoff hint. Previously 4× 403 paused the host, which
+  starved the crawler and made `bac` results unreliable.
+
+Tests: +4 (two crawler, two rate-limit) — suite 421 → 425 passing. Only `modules/crawler.py` and
+`core/rate_limit_manager.py` changed (plus version/CHANGELOG/tests). v2.1.0 tag is untouched.
+
 ## [2.1.0] - 2026-12-11
 
 AWPTF v2.1.0 upgrades the v2.0.0 scanner, across nine independently reviewed phases, into an
