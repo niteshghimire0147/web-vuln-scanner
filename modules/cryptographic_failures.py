@@ -206,6 +206,10 @@ class CryptographicFailuresScanner(ScannerBase):
         for cookie_str in raw_headers:
             cookie_lower = cookie_str.lower()
             cookie_name  = cookie_str.split("=")[0].strip()
+            # Evidence keeps the cookie's name and attributes but never its value:
+            # a session cookie value in a shared report is a usable credential.
+            attr_text = cookie_str.split(";", 1)[1].strip() if ";" in cookie_str else ""
+            masked = f"{cookie_name}=<redacted>" + (f"; {attr_text}" if attr_text else "")
 
             # Only inspect the attributes (after the first ';'), so a cookie
             # whose *name or value* contains "secure" is not mistaken for a flag.
@@ -234,7 +238,7 @@ class CryptographicFailuresScanner(ScannerBase):
                         f"network interception, cross-site scripting, or "
                         f"cross-site request forgery."
                     ),
-                    evidence=f"Set-Cookie: {cookie_str[:120]}",
+                    evidence=f"Set-Cookie: {masked[:160]}",
                     recommendation=(
                         "Set the Secure flag on all cookies to prevent "
                         "transmission over HTTP. Set HttpOnly to prevent "

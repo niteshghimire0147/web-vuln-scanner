@@ -50,11 +50,17 @@ prompt) used to tell a real hit from a catch-all response.
   stored/persistent XSS finding. The cleartext-transport chain no longer matches the bare word
   "http" (which hit any "HTTP 200" in evidence) and needs a cookie missing its Secure flag.
 
+### Security
+- **Cookie values are no longer written into reports.** The cookie-flag check put the full
+  `Set-Cookie` header in its evidence, so a report could carry a usable session cookie. This is
+  especially risky on authenticated scans of frameworks that re-issue the session on every
+  response. Evidence now keeps the cookie name and attributes only (`name=<redacted>; path=/`).
+
 ### Tests
 - 45 regression tests built from the real responses (soft-404 JSON body, homepage HTML, Apache
   403, encoded reflections, 64 KB truncation, shop search page). Several tests that encoded the
   old behaviour (a bare marker counted as XSS, HSTS on plain HTTP) were updated.
-  Suite: 470 passed, 1 skipped.
+  Suite: 471 passed, 1 skipped.
 
 ## [2.1.1] - 2026-12-12
 

@@ -232,6 +232,19 @@ def test_csrf_cookie_exempt_from_httponly_only():
     assert sorted(f["cwe_id"] for f in s.findings) == ["CWE-1275", "CWE-614"]
 
 
+@resp_mock.activate
+def test_cookie_evidence_never_contains_the_value():
+    """A session cookie value in a shared report is a credential: keep name + attributes only."""
+    resp_mock.add(resp_mock.GET, "https://t.local/", status=200,
+                  headers={"Set-Cookie": "shop_session=s3cr3tValue; path=/; httponly"})
+    s = CryptographicFailuresScanner(session=requests.Session(), target_url="https://t.local")
+    s._check_cookie_flags()
+    assert s.findings
+    for f in s.findings:
+        assert "s3cr3tValue" not in f["evidence"]
+        assert f["evidence"] == "Set-Cookie: shop_session=<redacted>; path=/; httponly"
+
+
 # ── Reporters ─────────────────────────────────────────────────────────────────
 
 _EVIL = '<script>alert("x")</script>'
