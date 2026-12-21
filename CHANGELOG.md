@@ -7,6 +7,55 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 _Nothing yet._
 
+## [2.1.2] - 2026-12-21
+
+Precision release. A scan of the author's own production site (a Laravel shop behind
+Cloudflare) produced about 30 false positives and 3 invalid attack chains. Detection logic is
+tightened so those patterns are no longer reported. No new attack payloads, modules or flags; the
+only new requests are cheap baselines (a random sibling path, the homepage, a neutral "Hello"
+prompt) used to tell a real hit from a catch-all response.
+
+### Fixed
+- **XSS:** a finding now requires the exact payload reflected verbatim (unencoded). An encoded
+  reflection, or the bare marker alone, is no longer XSS. The old "script context" check fired on
+  any page that had a `<script>` tag. Findings carry a public `reflection_excerpt`.
+- **False-positive filter:** XSS is confirmed only when the payload itself is unencoded (the
+  `reflection_excerpt` is checked first, so reflections past the 64 KB body cap count). Unrelated
+  `<script>` tags no longer confirm a finding, and encoded text elsewhere on the page no longer
+  vetoes one.
+- **API scanner:** soft-404 detection (JSON "not found"/"Invalid Route" envelopes served with
+  HTTP 200, catch-all routes matching a random path, URLs that return the homepage) applies to
+  discovery, BOLA, BFLA, rate-limit and shadow-version checks. Discovery and the rate-limit check
+  require an API content type. BOLA also requires the two objects to differ, and BFLA skips login
+  pages. API-doc detection uses specific fingerprints: an OpenAPI spec key, a doc-UI marker, or
+  XML with a WSDL `definitions` root. The generic words "schema" and "authorize" are gone.
+- **Info disclosure:** a 403 on a sensitive path is reported only when a random sibling with the
+  same shape (directory, leading dot, extension) is not also 403, so blanket deny rules are
+  ignored. Verbose-error signatures match real runtime formats (`... in file.php on line N`,
+  `ORA-NNNNN`, `mysql_*()`), not bare words like "Warning: ". sitemap.xml is no longer reported.
+  robots.txt is reported (INFORMATIONAL) only when its Disallow rules name sensitive-looking paths.
+- **Cookies:** CSRF double-submit cookies (XSRF-TOKEN, csrftoken, ...) are exempt from the
+  HttpOnly check only. Secure and SameSite still apply.
+- **Headers:** HSTS is checked only on HTTPS targets, at MEDIUM. Missing HSTS from the header and
+  crypto modules merges into one finding (shared title). The `Server` header is reported only when
+  it carries a version number.
+- **AI scanner:** an endpoint counts as AI only when it returns AI-shaped JSON (`choices`,
+  `generated_text`, `finish_reason`, `*_tokens`, `embedding`) or a 405 on an AI-specific path.
+  Ordinary HTML pages and generic paths like `/search` no longer qualify. Full HTML documents are
+  not treated as model replies. LLM01/LLM06 match only the reply text and ignore words the
+  endpoint also returns for a neutral prompt. Besides removing false positives, this sharply cuts
+  AI-module run time on non-AI sites (it was 28 minutes on the site above).
+- **Attack chains:** XSS chains ignore XSS findings the filter downgraded to `suspected`. Session
+  hijacking needs a missing-HttpOnly cookie that is not a CSRF token. "Stored XSS" needs a
+  stored/persistent XSS finding. The cleartext-transport chain no longer matches the bare word
+  "http" (which hit any "HTTP 200" in evidence) and needs a cookie missing its Secure flag.
+
+### Tests
+- 45 regression tests built from the real responses (soft-404 JSON body, homepage HTML, Apache
+  403, encoded reflections, 64 KB truncation, shop search page). Several tests that encoded the
+  old behaviour (a bare marker counted as XSS, HSTS on plain HTTP) were updated.
+  Suite: 470 passed, 1 skipped.
+
 ## [2.1.1] - 2026-12-12
 
 Narrow bug-fix release. Two behavioural defects found during the DVWA laboratory evaluation

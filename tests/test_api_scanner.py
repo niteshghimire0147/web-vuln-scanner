@@ -135,3 +135,93 @@ def test_discover_api_endpoints_skips_small_non_json_200():
               headers={"Content-Type": "text/html"}, body="hi")   # <100 bytes
     s = make_scanner()
     assert f"{TARGET}/swagger.json" not in s._discover_api_endpoints()
+
+
+# ── Precision regressions (from a real scan of a Laravel site) ───────────────
+
+import re as _re
+
+# Laravel catch-all served for every /api/* path, with HTTP 200.
+INVALID_ROUTE = '{"data":[],"success":false,"status":404,"message":"Invalid Route"}'
+HOMEPAGE = ("<!DOCTYPE html><html><head><title>Shop</title>"
+            '<script type="application/ld+json">{"@context":"https://schema.org"}</script>'
+            "</head><body>" + "<div class=product>item</div>" * 400 + "</body></html>")
+
+
+def _api_catch_all():
+    rmock.add(rmock.GET, _re.compile(rf"{TARGET}/api/.*"), status=200,
+              headers={"Content-Type": "application/json"}, body=INVALID_ROUTE)
+
+
+@rmock.activate
+def test_bola_ignores_json_not_found_envelope():
+    _api_catch_all()
+    s = make_scanner()
+    s._test_api1_bola()
+    assert s.findings == []
+
+
+@rmock.activate
+def test_bfla_ignores_json_not_found_envelope():
+    for method in (rmock.GET, rmock.POST, rmock.PUT, rmock.DELETE, rmock.PATCH):
+        rmock.add(method, _re.compile(rf"{TARGET}/api/.*"), status=200,
+                  headers={"Content-Type": "application/json"}, body=INVALID_ROUTE)
+    s = make_scanner()
+    s._test_api5_bfla()
+    assert s.findings == []
+
+
+@rmock.activate
+def test_bfla_ignores_catch_all_identical_to_random_path():
+    body = '{"items":[]}'
+    for method in (rmock.GET, rmock.POST, rmock.PUT, rmock.DELETE, rmock.PATCH):
+        rmock.add(method, _re.compile(rf"{TARGET}/.*"), status=200,
+                  headers={"Content-Type": "application/json"}, body=body)
+    s = make_scanner()
+    s._test_api5_bfla()
+    assert s.findings == []
+
+
+@rmock.activate
+def test_bola_still_reports_distinct_objects():
+    rmock.add(rmock.GET, f"{TARGET}/api/v1/users/1", status=200,
+              headers={"Content-Type": "application/json"},
+              body='{"id":1,"email":"a@example.test"}')
+    rmock.add(rmock.GET, f"{TARGET}/api/v1/users/2", status=200,
+              headers={"Content-Type": "application/json"},
+              body='{"id":2,"email":"b@example.test"}')
+    s = make_scanner()
+    s._test_api1_bola()
+    assert len(s.findings) == 1
+    assert s.findings[0]["owasp_id"] == "API1:2023"
+
+
+@rmock.activate
+def test_wsdl_query_returning_homepage_is_not_docs_or_api():
+    """'/?wsdl' answered with the homepage (which mentions schema.org)."""
+    rmock.add(rmock.GET, _re.compile(rf"{TARGET}/(\?.*)?$"), status=200,
+              headers={"Content-Type": "text/html; charset=UTF-8"}, body=HOMEPAGE)
+    s = make_scanner()
+    assert s._discover_api_endpoints() == []
+    s._test_api9_inventory()
+    assert s.findings == []
+
+
+@rmock.activate
+def test_real_wsdl_is_reported():
+    wsdl = ('<?xml version="1.0"?><wsdl:definitions xmlns:wsdl="http://schemas.xmlsoap.org/wsdl/">'
+            + "<wsdl:types/>" * 20 + "</wsdl:definitions>")
+    rmock.add(rmock.GET, _re.compile(rf"{TARGET}/\?wsdl$"), status=200,
+              headers={"Content-Type": "text/xml"}, body=wsdl)
+    s = make_scanner()
+    s._test_api9_inventory()
+    assert any("wsdl" in f["title"].lower() for f in s.findings)
+
+
+@rmock.activate
+def test_rate_limit_check_skips_html_pages():
+    rmock.add(rmock.GET, f"{TARGET}/", status=200,
+              headers={"Content-Type": "text/html"}, body=HOMEPAGE)
+    s = make_scanner()
+    s._test_api4_rate_limiting(f"{TARGET}/")
+    assert s.findings == []

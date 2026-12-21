@@ -222,6 +222,16 @@ def test_fully_flagged_cookie_has_no_findings():
     assert s.findings == []
 
 
+@resp_mock.activate
+def test_csrf_cookie_exempt_from_httponly_only():
+    """Laravel's XSRF-TOKEN must be JS-readable; Secure/SameSite still apply."""
+    resp_mock.add(resp_mock.GET, "https://t.local/", status=200,
+                  headers={"Set-Cookie": "XSRF-TOKEN=eyJpdiI6; expires=Mon, 01 Jan 2030 00:00:00 GMT; path=/"})
+    s = CryptographicFailuresScanner(session=requests.Session(), target_url="https://t.local")
+    s._check_cookie_flags()
+    assert sorted(f["cwe_id"] for f in s.findings) == ["CWE-1275", "CWE-614"]
+
+
 # ── Reporters ─────────────────────────────────────────────────────────────────
 
 _EVIL = '<script>alert("x")</script>'

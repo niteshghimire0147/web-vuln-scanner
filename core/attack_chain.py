@@ -123,6 +123,17 @@ class ChainRule:
     require_confirmed_steps: tuple             = ()
 
 
+# Shared predicates. A step backed by a finding the false-positive filter
+# downgraded to "suspected" (e.g. an XSS payload that was only reflected
+# encoded) must not be escalated into a chain.
+_NOT_SUSPECTED = EvidencePredicate(field="verification_status",
+                                   match=r"^\s*suspected\s*$", regex=True, negate=True)
+# Double-submit CSRF cookies are readable by JavaScript by design; their lack
+# of HttpOnly does not expose a session.
+_NOT_CSRF_COOKIE = EvidencePredicate(field="title", match=r"xsrf|csrf",
+                                     regex=True, negate=True)
+
+
 # ── Rule registry (extensible — append to add new rules) ──────────────────────
 
 CHAIN_RULES: list[ChainRule] = [
@@ -138,8 +149,14 @@ CHAIN_RULES: list[ChainRule] = [
         risk="Critical",
         must_match=[
             {"xss", "cross-site scripting"},
-            {"httponly", "cookie", "session"},
+            # Specifically a cookie without HttpOnly — a missing Secure or
+            # SameSite flag does not let injected script read the cookie.
+            {"httponly", "cwe-1004"},
         ],
+        step_predicates=(
+            (_NOT_SUSPECTED,),
+            (_NOT_CSRF_COOKIE,),
+        ),
         owasp_refs=["A03:2021", "A02:2021"],
         mitre_refs=["T1539"],
         recommendation=(
@@ -279,9 +296,12 @@ CHAIN_RULES: list[ChainRule] = [
         ),
         risk="High",
         must_match=[
-            {"xss", "cross-site scripting"},
+            # Only a stored/persistent XSS reaches every visitor; a reflected
+            # XSS does not make this chain.
+            {"stored xss", "persistent xss", "stored cross-site", "persistent cross-site"},
             {"csp", "content-security-policy", "content security policy"},
         ],
+        step_predicates=((_NOT_SUSPECTED,), ()),
         owasp_refs=["A03:2021", "A05:2021"],
         mitre_refs=["T1059.007"],
         recommendation=(
@@ -338,14 +358,19 @@ CHAIN_RULES: list[ChainRule] = [
     ChainRule(
         name="Insecure Cryptography + Data Transmission Risk",
         description=(
-            "Sensitive data is transmitted over HTTP (no encryption) while "
-            "session cookies lack the Secure flag, allowing a network-level "
-            "attacker to intercept both credentials and session tokens in cleartext."
+            "Traffic can travel in cleartext — the site is served over HTTP, or "
+            "it lacks HSTS so a network attacker can force a plain-HTTP request — "
+            "while cookies lack the Secure flag. A network-level attacker can "
+            "then capture those cookies (including session tokens) in cleartext."
         ),
         risk="High",
         must_match=[
-            {"http", "plaintext", "no https", "missing hsts", "no encryption"},
-            {"secure flag", "cookie", "session"},
+            # Transport weakness only. The bare word "http" is NOT a keyword:
+            # it matched any finding whose evidence said "HTTP 200".
+            {"unencrypted http", "cleartext", "plaintext", "no https", "no encryption",
+             "missing hsts", "strict-transport-security", "cwe-319", "cwe-523"},
+            # A cookie missing its Secure flag specifically.
+            {"'secure' flag", "secure flag", "cwe-614"},
         ],
         owasp_refs=["A02:2021"],
         mitre_refs=["T1040"],

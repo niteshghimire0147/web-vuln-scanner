@@ -120,3 +120,68 @@ def test_chain_lists_all_contributing_findings():
     chain = next(c for c in AttackChainEngine().correlate(findings)
                  if c["chain"] == "Session Hijacking via XSS")
     assert len(chain["related_findings"]) == 3
+
+
+# ── Precision regressions (the three chains from a real scan were all wrong) ──
+
+def _suspected(f):
+    f["verification_status"] = "suspected"
+    return f
+
+
+def test_suspected_xss_does_not_build_session_hijacking():
+    findings = [
+        _suspected(_f("Reflected XSS in Form", cwe="CWE-79")),
+        _f("Insecure Cookie: Missing 'Httponly' Flag — 'sid'", cwe="CWE-1004"),
+    ]
+    assert "Session Hijacking via XSS" not in _names(findings)
+
+
+def test_csrf_cookie_does_not_build_session_hijacking():
+    findings = [
+        _f("Reflected XSS in URL Parameter 'q'", cwe="CWE-79"),
+        _f("Insecure Cookie: Missing 'Httponly' Flag — 'XSRF-TOKEN'", cwe="CWE-1004"),
+    ]
+    assert "Session Hijacking via XSS" not in _names(findings)
+
+
+def test_missing_secure_flag_alone_does_not_build_session_hijacking():
+    findings = [
+        _f("Reflected XSS in URL Parameter 'q'", cwe="CWE-79"),
+        _f("Insecure Cookie: Missing 'Secure' Flag — 'sid'", cwe="CWE-614"),
+        _f("Insecure Cookie: Missing 'Samesite' Attribute — 'sid'", cwe="CWE-1275"),
+    ]
+    assert "Session Hijacking via XSS" not in _names(findings)
+
+
+def test_reflected_xss_is_not_stored_xss_chain():
+    findings = [
+        _f("Reflected XSS in URL Parameter 'q'", cwe="CWE-79"),
+        _f("Missing Security Header: Content-Security-Policy"),
+    ]
+    assert "Stored XSS Leading to Malware Distribution" not in _names(findings)
+
+
+def test_stored_xss_plus_missing_csp_chain():
+    findings = [
+        _f("Stored XSS in Comment Body", cwe="CWE-79"),
+        _f("Missing Security Header: Content-Security-Policy"),
+    ]
+    assert "Stored XSS Leading to Malware Distribution" in _names(findings)
+
+
+def test_http_200_in_evidence_does_not_build_crypto_chain():
+    findings = [
+        _f("API5:2023 — Admin API Function Accessible: GET /api/admin",
+           "GET https://x/api/admin → HTTP 200"),
+        _f("Insecure Cookie: Missing 'Samesite' Attribute — 'sid'", cwe="CWE-1275"),
+    ]
+    assert "Insecure Cryptography + Data Transmission Risk" not in _names(findings)
+
+
+def test_missing_hsts_plus_cookie_without_secure_chain():
+    findings = [
+        _f("Missing Security Header: Strict-Transport-Security", cwe="CWE-319"),
+        _f("Insecure Cookie: Missing 'Secure' Flag — 'app_session'", cwe="CWE-614"),
+    ]
+    assert "Insecure Cryptography + Data Transmission Risk" in _names(findings)

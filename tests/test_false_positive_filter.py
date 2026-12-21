@@ -75,6 +75,29 @@ class TestEvaluateSQLi:
         )
         assert decision.keep is False
 
+    def test_unrelated_script_tags_do_not_confirm_encoded_reflection(self):
+        """Every page has <script>; that must not confirm an escaped reflection."""
+        payload = '<script>alert("xsstest7f3a")</script>'
+        body = ('<html><script src="/app.js"></script>'
+                '<p>&lt;script&gt;alert(&quot;xsstest7f3a&quot;)&lt;/script&gt;</p></html>')
+        decision = make_filter().evaluate_xss(payload=payload, response_body=body)
+        assert decision.keep is False
+
+    def test_url_encoded_reflection_rejects(self):
+        payload = '<script>alert("xsstest7f3a")</script>'
+        body = ('<html><script>var a=1;</script><a href="/p?s=%3Cscript%3Ealert%28%22'
+                'xsstest7f3a%22%29%3C%2Fscript%3E">2</a></html>')
+        decision = make_filter().evaluate_xss(payload=payload, response_body=body)
+        assert decision.keep is False
+
+    def test_verbatim_hit_not_vetoed_by_other_encoded_text(self):
+        payload = "<script>alert(1)</script>"
+        body = "<p>&lt;script&gt; is escaped here</p><div><script>alert(1)</script></div>"
+        assert make_filter().evaluate_xss(payload, body).keep is True
+
+    def test_empty_payload_is_not_confirmed(self):
+        assert make_filter().evaluate_xss("", "<script>x</script>").keep is False
+
     def test_returns_filter_decision(self):
         flt = make_filter()
         result = flt.evaluate_sqli("'", "normal response")
@@ -138,6 +161,29 @@ class TestEvaluateXSS:
             response_body="\\u003cscript\\u003ealert(1)",
         )
         assert decision.keep is False
+
+    def test_unrelated_script_tags_do_not_confirm_encoded_reflection(self):
+        """Every page has <script>; that must not confirm an escaped reflection."""
+        payload = '<script>alert("xsstest7f3a")</script>'
+        body = ('<html><script src="/app.js"></script>'
+                '<p>&lt;script&gt;alert(&quot;xsstest7f3a&quot;)&lt;/script&gt;</p></html>')
+        decision = make_filter().evaluate_xss(payload=payload, response_body=body)
+        assert decision.keep is False
+
+    def test_url_encoded_reflection_rejects(self):
+        payload = '<script>alert("xsstest7f3a")</script>'
+        body = ('<html><script>var a=1;</script><a href="/p?s=%3Cscript%3Ealert%28%22'
+                'xsstest7f3a%22%29%3C%2Fscript%3E">2</a></html>')
+        decision = make_filter().evaluate_xss(payload=payload, response_body=body)
+        assert decision.keep is False
+
+    def test_verbatim_hit_not_vetoed_by_other_encoded_text(self):
+        payload = "<script>alert(1)</script>"
+        body = "<p>&lt;script&gt; is escaped here</p><div><script>alert(1)</script></div>"
+        assert make_filter().evaluate_xss(payload, body).keep is True
+
+    def test_empty_payload_is_not_confirmed(self):
+        assert make_filter().evaluate_xss("", "<script>x</script>").keep is False
 
     def test_returns_filter_decision(self):
         flt = make_filter()

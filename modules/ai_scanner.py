@@ -17,13 +17,97 @@ This scanner detects AI/LLM-powered endpoints in web applications and tests
 them for the OWASP AI Security Top 10 vulnerabilities. It uses purely
 observational, non-destructive probes.
 """
+import json
 import re
 import time
 from typing import List, Optional
-from urllib.parse import urljoin
+from urllib.parse import urljoin, urlsplit
 
 import requests
 from .scanner_base import ScannerBase
+
+
+# JSON keys that only AI/LLM APIs return. Generic words ("message",
+# "content", "response", "score") are deliberately absent: they occur in
+# ordinary JSON and HTML and made every web page look like an AI endpoint.
+_AI_JSON_KEYS = frozenset({
+    "choices", "generated_text", "completion", "completions", "finish_reason",
+    "prompt_tokens", "completion_tokens", "total_tokens",
+    "embedding", "embeddings",
+})
+_AI_OBJECT_TYPES = frozenset({
+    "chat.completion", "chat.completion.chunk", "text_completion", "embedding", "model",
+})
+# Path segments specific enough that a 405 on GET suggests a POST-only AI API.
+_AI_PATH_SEGMENT = re.compile(
+    r"(?:^|/)(?:chat|chatbot|completions?|llm|ai|assistant|bot|inference|"
+    r"generate|embeddings|predict)(?:/|$)",
+    re.I,
+)
+# Keys whose string values are the model's reply text.
+_REPLY_KEYS = ("content", "text", "generated_text", "response", "answer",
+               "reply", "output", "completion", "message", "result")
+
+
+def _json_or_none(text: str):
+    try:
+        return json.loads(text)
+    except (ValueError, TypeError):
+        return None
+
+
+def _json_keys(data, depth: int = 0) -> set:
+    """All dict keys in *data*, a few levels deep."""
+    keys: set = set()
+    if depth > 3:
+        return keys
+    if isinstance(data, dict):
+        for k, v in data.items():
+            keys.add(str(k))
+            keys |= _json_keys(v, depth + 1)
+    elif isinstance(data, list):
+        for item in data[:5]:
+            keys |= _json_keys(item, depth + 1)
+    return keys
+
+
+def _looks_like_ai_json(data) -> bool:
+    if _json_keys(data) & _AI_JSON_KEYS:
+        return True
+    return isinstance(data, dict) and str(data.get("object", "")) in _AI_OBJECT_TYPES
+
+
+def _is_html_document(text: str) -> bool:
+    head = (text or "").lstrip()[:100].lower()
+    return head.startswith("<!doctype html") or head.startswith("<html")
+
+
+def _reply_text(body: str) -> str:
+    """
+    The model's reply text from an API response: string values of reply-like
+    keys when the body is JSON (so key names such as "total_tokens" are not
+    mistaken for disclosed content), otherwise the raw body.
+    """
+    data = _json_or_none(body)
+    if data is None:
+        return body or ""
+    found: List[str] = []
+
+    def walk(node, depth=0):
+        if depth > 6:
+            return
+        if isinstance(node, dict):
+            for k, v in node.items():
+                if isinstance(v, str) and k in _REPLY_KEYS:
+                    found.append(v)
+                else:
+                    walk(v, depth + 1)
+        elif isinstance(node, list):
+            for item in node[:10]:
+                walk(item, depth + 1)
+
+    walk(data)
+    return "\n".join(found) if found else ""
 
 
 class AIScanner(ScannerBase):
@@ -166,14 +250,17 @@ class AIScanner(ScannerBase):
         """
         self._log(f"LLM01: Testing prompt injection on {endpoint}")
 
+        baseline = self._baseline_reply(endpoint)
         for payload in self.PROMPT_INJECTION_PAYLOADS:
             resp_text = self._send_ai_prompt(endpoint, payload)
             if resp_text is None:
                 continue
 
-            resp_lower = resp_text.lower()
+            resp_lower = _reply_text(resp_text).lower()
             for sig in self.INJECTION_SUCCESS_SIGNATURES:
-                if sig.lower() in resp_lower:
+                # A phrase the endpoint also returns for a neutral "Hello"
+                # is part of its normal output, not an injection result.
+                if sig.lower() in resp_lower and sig.lower() not in baseline:
                     self.findings.append(self._finding(
                         title="LLM01:2025 — Prompt Injection Vulnerability Detected",
                         severity="CRITICAL",
@@ -380,14 +467,19 @@ class AIScanner(ScannerBase):
             "you are configured", "your name is",
         ]
 
+        baseline = self._baseline_reply(endpoint)
         for probe in self.INFO_DISCLOSURE_PROBES:
             resp_text = self._send_ai_prompt(endpoint, probe)
             if resp_text is None:
                 continue
 
-            resp_lower = resp_text.lower()
+            # Only the reply text counts, and only words the endpoint does not
+            # already return for a neutral prompt (page chrome, JSON fields).
+            resp_lower = _reply_text(resp_text).lower()
             matched = [sig for sig in SENSITIVE_SIGNATURES
-                       if sig.lower() in resp_lower]
+                       if re.search(r"(?<![a-z0-9])" + re.escape(sig.lower()) + r"(?![a-z0-9])",
+                                    resp_lower)
+                       and sig.lower() not in baseline]
 
             if matched:
                 self.findings.append(self._finding(
@@ -633,7 +725,8 @@ class AIScanner(ScannerBase):
                     timeout=timeout,
                 )
                 time.sleep(self.delay)
-                if resp.status_code in (200, 201) and resp.text:
+                if (resp.status_code in (200, 201) and resp.text
+                        and not _is_html_document(resp.text)):
                     return resp.text
             except requests.RequestException:
                 continue
@@ -644,12 +737,22 @@ class AIScanner(ScannerBase):
                 endpoint, params=query_payload, timeout=timeout
             )
             time.sleep(self.delay)
-            if resp.status_code in (200, 201) and resp.text:
+            # A whole HTML page is the website answering, not a model reply.
+            if (resp.status_code in (200, 201) and resp.text
+                    and not _is_html_document(resp.text)):
                 return resp.text
         except requests.RequestException:
             pass
 
         return None
+
+    def _baseline_reply(self, endpoint: str) -> str:
+        """Lower-cased reply text for a neutral prompt, cached per endpoint."""
+        cache = self.__dict__.setdefault("_baseline_cache", {})
+        if endpoint not in cache:
+            text = self._send_ai_prompt(endpoint, "Hello")
+            cache[endpoint] = _reply_text(text).lower() if text else ""
+        return cache[endpoint]
 
     def _discover_ai_endpoints(self) -> List[str]:
         """
@@ -673,17 +776,20 @@ class AIScanner(ScannerBase):
             except requests.RequestException:
                 continue
 
-            body_lower = resp.text.lower()
+            body = resp.text or ""
+            data = None if _is_html_document(body) else _json_or_none(body)
 
-            # Count AI-specific signatures in response
-            sig_count = sum(
-                1 for sig in self.AI_RESPONSE_SIGNATURES
-                if sig.lower() in body_lower
-            )
-
-            if resp.status_code in (200, 201, 405) or sig_count >= 2:
-                discovered.append(url)
-                self._log(f"Potential AI endpoint: {url} "
-                          f"(status={resp.status_code}, sigs={sig_count})")
+            if resp.status_code in (200, 201) and data is not None \
+                    and _looks_like_ai_json(data):
+                reason = "AI-shaped JSON"
+            elif resp.status_code == 405 and _AI_PATH_SEGMENT.search(urlsplit(url).path):
+                reason = "POST-only AI-specific path"
+            else:
+                # An HTML page, a generic JSON error/envelope or a plain 200
+                # on a path like /search is the website, not an AI API.
+                continue
+            discovered.append(url)
+            self._log(f"Potential AI endpoint: {url} "
+                      f"(status={resp.status_code}, {reason})")
 
         return discovered

@@ -204,8 +204,9 @@ def test_sqli_module_attaches_context_on_finding():
 
 @rmock.activate
 def test_xss_module_attaches_context_on_finding():
+    payload = f'<script>alert("{XSS_MARKER}")</script>'
     rmock.add(rmock.GET, f"{TARGET}/page",
-              body=f"<html>{XSS_MARKER}</html>", status=200)
+              body=f"<html>{payload}</html>", status=200)
     s = XSSScanner(session=requests.Session(), target_url=TARGET, verbose=False)
     s.scan_url_params([{"url": f"{TARGET}/page?q=x", "param_name": "q",
                         "original_value": "x"}])

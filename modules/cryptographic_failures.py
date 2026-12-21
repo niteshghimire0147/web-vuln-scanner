@@ -18,6 +18,12 @@ from urllib.parse import urlparse
 import requests
 from .scanner_base import ScannerBase
 
+# CSRF tokens that frameworks deliberately expose to JavaScript
+# (double-submit pattern). Lower-case cookie names.
+_CSRF_COOKIE_NAMES = frozenset({
+    "xsrf-token", "csrf-token", "csrftoken", "_csrf", "csrf_token", "x-csrf-token",
+})
+
 
 class CryptographicFailuresScanner(ScannerBase):
     """
@@ -209,7 +215,11 @@ class CryptographicFailuresScanner(ScannerBase):
             issues = []  # (description, CWE)
             if "secure" not in attr_names:
                 issues.append(("missing 'Secure' flag (cookie transmitted over HTTP)", "CWE-614"))
-            if "httponly" not in attr_names:
+            # Double-submit CSRF cookies (Laravel/Angular XSRF-TOKEN, Django
+            # csrftoken, ...) must be readable by JavaScript to work; HttpOnly
+            # is intentionally absent and does not protect a session.
+            if ("httponly" not in attr_names
+                    and cookie_name.lower() not in _CSRF_COOKIE_NAMES):
                 issues.append(("missing 'HttpOnly' flag (accessible via JavaScript)", "CWE-1004"))
             if "samesite" not in attr_names:
                 issues.append(("missing 'SameSite' attribute (CSRF risk)", "CWE-1275"))
@@ -253,7 +263,8 @@ class CryptographicFailuresScanner(ScannerBase):
         hsts = resp.headers.get("Strict-Transport-Security", "")
         if not hsts:
             self.findings.append(self._finding(
-                title="Missing HTTP Strict-Transport-Security (HSTS) Header",
+                # Same title as header_auditor so the two reports merge.
+                title="Missing Security Header: Strict-Transport-Security",
                 severity="MEDIUM",
                 description=(
                     "The HTTPS response does not include an HSTS header. Without "

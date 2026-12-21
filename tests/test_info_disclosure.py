@@ -216,3 +216,86 @@ def test_python_traceback_detected():
     tb_findings = [f for f in findings if "Python stack trace" in f["title"]]
     assert len(tb_findings) >= 1
     assert tb_findings[0]["severity"] == "MEDIUM"
+
+
+# ── Precision regressions (from a real scan of a Laravel site) ─────────────────
+
+APACHE_403 = ("<!DOCTYPE HTML PUBLIC \"-//IETF//DTD HTML 2.0//EN\"><html><head>"
+              "<title>403 Forbidden</title></head><body><h1>Forbidden</h1></body></html>")
+
+
+@resp_mock.activate
+def test_blanket_403_on_extension_is_suppressed():
+    """Every *.zip / *.sql / *.yml is denied, existing or not: no 'exists' finding."""
+    denied = re.compile(r"^/(?:[^/]*\.(?:zip|gz|sql|ya?ml)|\.git/.*)$")
+
+    def route(request):
+        path = request.path_url.split("?")[0]
+        if denied.match(path):
+            return 403, {}, APACHE_403
+        return 404, {}, "<html>404</html>"
+
+    resp_mock.add_callback(resp_mock.GET, ANY, callback=route)
+
+    findings = make_scanner().scan()
+    restricted = [f["title"] for f in findings if "Access Restricted" in f["title"]]
+    assert restricted == []
+
+
+@resp_mock.activate
+def test_specific_403_still_reported_with_canary_evidence():
+    """/.env is 403 while a random dotfile is 404 → keep the LOW finding."""
+    resp_mock.add(resp_mock.GET, PROBE, body="<html>404</html>", status=404)
+    resp_mock.add(resp_mock.GET, TARGET + "/.env", body=APACHE_403, status=403)
+    _add_catchall_404()
+
+    findings = make_scanner().scan()
+    env = [f for f in findings if "Access Restricted" in f["title"] and f["title"].endswith("/.env")]
+    assert len(env) == 1
+    assert "random sibling" in env[0]["evidence"] and "404" in env[0]["evidence"]
+
+
+@resp_mock.activate
+def test_ui_text_starting_with_warning_is_not_php_warning():
+    page = ('<html><div class="modal"><p>Warning: You cannot undo this action</p>'
+            "<p>mysql_ is not mentioned as a call here</p><p>ORA- prefix only</p></div></html>")
+    resp_mock.add(resp_mock.GET, ANY, body=page, status=404)
+    findings = make_scanner().scan()
+    assert [f for f in findings if "Verbose Error" in f["title"]] == []
+
+
+@resp_mock.activate
+def test_real_php_warning_detected():
+    page = ("<br />\n<b>Warning</b>:  Undefined variable $x in <b>/var/www/html/index.php</b>"
+            " on line <b>12</b><br />")
+    resp_mock.add(resp_mock.GET, ANY, body=page, status=200)
+    findings = make_scanner().scan()
+    assert any(f["title"] == "Verbose Error Message: PHP warning" for f in findings)
+
+
+@resp_mock.activate
+def test_robots_and_sitemap_are_not_sensitive_files():
+    robots = ("User-agent: *\nDisallow: /cart\nDisallow: /checkout\nDisallow: /admin\n"
+              "Disallow: /daraz-webhook\nSitemap: https://testapp.local/sitemap.xml\n")
+    resp_mock.add(resp_mock.GET, TARGET + "/robots.txt", body=robots, status=200,
+                  headers={"Content-Type": "text/plain"})
+    resp_mock.add(resp_mock.GET, TARGET + "/sitemap.xml", status=200,
+                  body='<?xml version="1.0"?><urlset></urlset>',
+                  headers={"Content-Type": "application/xml"})
+    _add_catchall_404()
+
+    findings = make_scanner().scan()
+    assert not [f for f in findings if "Sensitive File Exposed" in f["title"]]
+    robots_f = [f for f in findings if "robots.txt" in f["title"]]
+    assert len(robots_f) == 1
+    assert robots_f[0]["severity"] == "INFORMATIONAL"
+    assert "/admin" in robots_f[0]["evidence"] and "/daraz-webhook" in robots_f[0]["evidence"]
+    assert "/cart" not in robots_f[0]["evidence"]
+
+
+@resp_mock.activate
+def test_robots_without_sensitive_paths_not_reported():
+    resp_mock.add(resp_mock.GET, TARGET + "/robots.txt", status=200,
+                  body="User-agent: *\nDisallow: /cart\n", headers={"Content-Type": "text/plain"})
+    _add_catchall_404()
+    assert not [f for f in make_scanner().scan() if "robots" in f["title"]]
