@@ -1,14 +1,14 @@
-# web-vuln-scanner v2.1.0 — configuration
-# CLI flags always override these values.
+# web-vuln-scanner v2.1.3 — configuration
+# These values are the defaults; a CLI flag always overrides them.
 
 scan:
   timeout: 10        # HTTP request timeout (seconds)
-  delay: 0.0         # Delay between requests — respect rate limits
+  delay: 0.0         # Delay between requests (seconds)
   depth: 2           # Crawler depth
   max_pages: 50      # Maximum pages to crawl
-  threads: 10        # Concurrent request workers
+  threads: 4         # Modules run concurrently (1 = sequential, max 16)
 
-modules:
+modules:             # false = left out of `--modules all`
   # OWASP Web Application Top 10 (2021)
   headers: true      # A05:2021 — Security header audit
   info:    true      # A05:2021 — Information disclosure
@@ -29,13 +29,6 @@ false_positive:
   reflection_threshold: 0.8
   response_body_max_bytes: 65536      # cap stored response body before truncation
   excerpt_max_chars: 4096             # cap for the excerpt attached to findings
-  error_keywords:
-    - "sql syntax"
-    - "mysql_fetch"
-    - "ora-"
-    - "pg_query"
-    - "sqlite3"
-    - "unclosed quotation"
 
 llm_verify:
   enabled: false                 # advisory LLM review of findings; OFF by default
@@ -52,6 +45,33 @@ llm_verify:
   promote: false                 # opt-in: let a high-confidence verdict change verification_status
   promote_confidence: 0.7        # minimum confidence for promotion
 
+# Layer 2 — agentic exploration plane (off by default; used only with --agentic).
+#  See docs/AGENTIC_DESIGN.md §E, §G.1, §H. There is NO configuration-based
+#  pre-approval: an "approved_actions" key is rejected by the profile schema.
+agentic:
+  # Hard budget caps per run (exceeding one stops the run cleanly).
+  max_steps: 20
+  max_tool_calls: 50
+  max_wall_seconds: 600
+  max_llm_tokens: 200000
+  tool_timeout_seconds: 60        # per-tool-call timeout, independent of the wall clock
+  # OpenAI-compatible provider (advisory planner/evaluator only). The API key is
+  # read from the environment variable named here, never stored.
+  base_url: null
+  api_key_env: AGENTIC_API_KEY
+  model: null
+  # Evidence store: retention window and per-run total-size cap (bytes).
+  evidence_retention_days: 30
+  evidence_max_bytes: 104857600   # 100 MB
+  # Per-task host policy (§H.3). block_hosts is checked BEFORE the scope check;
+  # allow_hosts is an additional restriction on top of scope (empty = no extra).
+  allow_hosts: []
+  block_hosts:
+    - .gov
+    - .gov.cn
+    - .edu
+    - .edu.cn
+
 rate_limit:
   enabled: true                   # observe server restrictions and back off politely
   request_delay_seconds: 0.0      # fixed polite delay before each request (0 = off; keeps default timing)
@@ -66,11 +86,3 @@ rate_limit:
   require_authorized_resume: true # never resume a paused host without explicit authorization
   # NOTE: AWPTF never rotates IP/MAC/proxy and never bypasses a block. A blocked host is
   # recorded, paused and surfaced to the operator for an authorized decision.
-
-output:
-  format: "html"
-  directory: "output"
-  verbose: false
-  quiet: false
-
-user_agent: "WebVulnScanner/2.0 (authorized-security-testing)"

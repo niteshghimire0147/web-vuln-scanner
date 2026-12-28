@@ -3,6 +3,8 @@ scanner_base.py — Abstract base class for all OWASP scanner modules.
 
 Every scanner inherits from ScannerBase and implements scan().
 """
+import sys
+import time
 from abc import ABC, abstractmethod
 from typing import List, Optional
 import requests
@@ -14,6 +16,27 @@ _CTX_HEADERS = ("Content-Type", "Content-Length", "Location", "Server")
 # Fallback caps used when config.yaml is unavailable.
 _DEFAULT_BODY_MAX_BYTES = 65536
 _DEFAULT_EXCERPT_MAX_CHARS = 4096
+
+# Form controls that keep the value the page gave them (anti-CSRF tokens, submit
+# buttons, ...). Overwriting them makes the server reject the request before the
+# tested field is ever used.
+PRESERVED_INPUT_TYPES = frozenset({
+    "hidden", "submit", "button", "image", "reset", "checkbox", "radio", "file",
+})
+
+
+def injectable_inputs(inputs: List[dict]) -> List[dict]:
+    """Named form controls a payload may be written to."""
+    return [i for i in inputs if i.get("name")
+            and str(i.get("type") or "text").lower() not in PRESERVED_INPUT_TYPES]
+
+
+def fill_form(inputs: List[dict], payload: str) -> dict:
+    """Form data with *payload* in every injectable field and the original value
+    in every other named field."""
+    targets = {id(i) for i in injectable_inputs(inputs)}
+    return {i["name"]: payload if id(i) in targets else (i.get("value") or "")
+            for i in inputs if i.get("name")}
 
 
 class ScannerBase(ABC):
@@ -37,7 +60,7 @@ class ScannerBase(ABC):
         Args:
             session: Shared requests.Session (with cookies, headers, auth).
             target_url: Base URL of the target.
-            verbose: If True, print progress to stdout.
+            verbose: If True, print progress to stderr.
             timeout: HTTP request timeout in seconds.
             delay: Seconds to sleep between requests (rate limiting).
             custom_payloads: Override payload list from -w / data/<module>.txt.
@@ -110,9 +133,14 @@ class ScannerBase(ABC):
         }
 
     def _log(self, msg: str) -> None:
-        """Print a verbose progress message if verbose mode is on."""
+        """Print a verbose progress message to stderr if verbose mode is on."""
         if self.verbose:
-            print(f"  [*] {msg}")
+            print(f"  [*] {msg}", file=sys.stderr)
+
+    def _pause(self) -> None:
+        """Honour --delay between requests."""
+        if self.delay > 0:
+            time.sleep(self.delay)
 
     # ── Response context (Phase 1: evidence capture for FP verification) ──────
 

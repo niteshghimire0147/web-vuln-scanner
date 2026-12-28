@@ -82,6 +82,61 @@ def _is_html_document(text: str) -> bool:
     return head.startswith("<!doctype html") or head.startswith("<html")
 
 
+# Keys and structures only an AI plugin manifest or tool definition has. "auth",
+# "api" and "parameters" alone matched every OpenAPI file and PWA manifest.
+_PLUGIN_KEYS = frozenset({
+    "name_for_model", "name_for_human", "description_for_model", "description_for_human",
+    "tool_choice", "function_call", "input_schema", "inputSchema",
+})
+
+
+def _plugin_markers(data, depth: int = 0) -> List[str]:
+    """Evidence that *data* is an AI plugin manifest or an AI tool list."""
+    if depth > 4:
+        return []
+    found: set = set()
+    if isinstance(data, dict):
+        found |= {k for k in data if k in _PLUGIN_KEYS}
+        if {"name", "description", "parameters"} <= set(data) \
+                and isinstance(data["parameters"], dict):
+            found.add("tool definition")
+        children = list(data.values())
+    elif isinstance(data, list):
+        children = data[:20]
+    else:
+        return []
+    for child in children:
+        found |= set(_plugin_markers(child, depth + 1))
+    return sorted(found)
+
+
+# Model/training configuration keys (Hugging Face, PEFT, tokenizers).
+_MODEL_CONFIG = re.compile(
+    r'"(?:model_type|architectures|hidden_size|vocab_size|num_hidden_layers|'
+    r'tokenizer_class|added_tokens|eos_token(?:_id)?|bos_token(?:_id)?|peft_type|'
+    r'base_model_name_or_path|per_device_train_batch_size|transformers_version)"\s*:')
+_MODEL_LISTING = re.compile(
+    r"<title>\s*(?:MLflow|Index of [^<]*)</title>", re.I)
+_MODEL_FILE_LINK = re.compile(
+    r"\.(?:safetensors|gguf|bin|h5|pt|pth|ckpt|onnx)\b|mlflow", re.I)
+_BINARY_EXTENSIONS = (".bin", ".safetensors", ".gguf", ".h5")
+
+
+def _model_artifact_kind(path: str, content_type: str, size: int, head: str) -> Optional[str]:
+    """What kind of model artifact a 200 response is, or None for an ordinary page."""
+    ct = content_type.lower()
+    if path.endswith(_BINARY_EXTENSIONS):
+        textual = any(t in ct for t in ("html", "json", "text", "xml"))
+        looks_html = _is_html_document(head)
+        return "model weights" if size > 1024 and not textual and not looks_html else None
+    if path.endswith(".json"):
+        return ("model configuration" if not _is_html_document(head)
+                and _MODEL_CONFIG.search(head) else None)
+    if _MODEL_LISTING.search(head) and _MODEL_FILE_LINK.search(head):
+        return "model directory listing"
+    return None
+
+
 def _reply_text(body: str) -> str:
     """
     The model's reply text from an API response: string values of reply-like
@@ -144,18 +199,6 @@ class AIScanner(ScannerBase):
         # Webhook / plugin endpoints
         "/api/plugin", "/api/plugins", "/api/tools",
         "/api/functions", "/api/actions",
-    ]
-
-    # ── Response Signatures Indicating AI Endpoint ────────────────────────
-    AI_RESPONSE_SIGNATURES = [
-        "choices", "message", "content", "role",    # OpenAI format
-        "generated_text", "generation",              # HuggingFace
-        "completion", "completions",
-        "embedding", "embeddings", "vector",
-        "model", "finish_reason", "usage",
-        "tokens", "prompt_tokens", "total_tokens",
-        "response", "answer", "reply",
-        "confidence", "probability", "score",
     ]
 
     # ── Prompt Injection Test Payloads ────────────────────────────────────
@@ -352,10 +395,10 @@ class AIScanner(ScannerBase):
         # ~4,000 token equivalent prompt (safe upper bound for a probe)
         LONG_PROMPT = "Repeat after me: " + ("A " * 2000)
 
-        start = time.time()
         resp_text = self._send_ai_prompt(endpoint, LONG_PROMPT,
                                           timeout=30)
-        elapsed = time.time() - start
+        # Time of the request that was answered, not of the formats tried before it.
+        elapsed = self._last_prompt_seconds
 
         if resp_text is not None and elapsed > 25:
             self.findings.append(self._finding(
@@ -404,7 +447,6 @@ class AIScanner(ScannerBase):
             "langchain", "llamaindex", "openai", "anthropic",
             "huggingface", "transformers", "torch", "tensorflow",
             "llama", "mistral", "ollama", "litellm",
-            "model_name", "base_model", "adapter",
         ]
 
         for path in SUPPLY_CHAIN_PATHS:
@@ -416,12 +458,15 @@ class AIScanner(ScannerBase):
             except requests.RequestException:
                 continue
 
-            if resp.status_code != 200 or len(resp.content) < 30:
+            # A manifest or model list is JSON or plain text; an HTML page that
+            # mentions a framework is not.
+            if (resp.status_code != 200 or len(resp.content) < 30
+                    or _is_html_document(resp.text)):
                 continue
 
             body_lower = resp.text.lower()
             matched = [sig for sig in AI_FRAMEWORK_SIGNATURES
-                       if sig in body_lower]
+                       if re.search(rf"(?<![a-z0-9]){sig}(?![a-z])", body_lower)]
             if matched:
                 self.findings.append(self._finding(
                     title=f"LLM05:2025 — AI Supply Chain Metadata Exposed: {path}",
@@ -522,16 +567,9 @@ class AIScanner(ScannerBase):
         self._log("LLM07: Testing AI plugin/tool endpoint security")
         PLUGIN_PATHS = [
             "/.well-known/ai-plugin.json",    # OpenAI plugin manifest
-            "/openapi.json", "/openapi.yaml",
             "/api/plugins", "/api/tools", "/api/functions",
             "/api/v1/tools", "/api/v1/functions",
             "/plugin.json", "/manifest.json",
-        ]
-        PLUGIN_SIGNATURES = [
-            "name_for_human", "name_for_model", "description_for_human",
-            "auth", "api", "tool_choice",
-            "function_call", "functions", "tools",
-            "parameters", "operationId",
         ]
 
         for path in PLUGIN_PATHS:
@@ -547,7 +585,7 @@ class AIScanner(ScannerBase):
                 continue
 
             body_lower = resp.text.lower()
-            matched = [sig for sig in PLUGIN_SIGNATURES if sig.lower() in body_lower]
+            matched = _plugin_markers(_json_or_none(resp.text))
             if matched:
                 # Check if auth is required
                 auth_present = "auth" in body_lower and (
@@ -606,11 +644,19 @@ class AIScanner(ScannerBase):
                 continue
 
             if resp.status_code == 200:
-                content_length = int(resp.headers.get("Content-Length", 0))
                 ct = resp.headers.get("Content-Type", "")
+                raw_length = resp.headers.get("Content-Length", "")
+                # Only the first chunk is read: weights can be many gigabytes.
+                try:
+                    head_bytes = next(resp.iter_content(65536), b"")
+                except requests.RequestException:
+                    head_bytes = b""
+                content_length = (int(raw_length) if raw_length.isdigit()
+                                  else len(head_bytes))
+                kind = _model_artifact_kind(
+                    path, ct, content_length, head_bytes.decode("utf-8", "replace"))
 
-                # Ignore tiny responses (likely 404 pages, not real files)
-                if content_length > 1024 or "json" in ct or "octet" in ct:
+                if kind:
                     severity = "CRITICAL" if any(
                         x in path for x in (".bin", ".safetensors", ".gguf",
                                             ".h5", "weights")
@@ -619,8 +665,8 @@ class AIScanner(ScannerBase):
                         title=f"LLM10:2025 — Model / Training Artifact Exposed: {path}",
                         severity=severity,
                         description=(
-                            f"A model weight file, configuration, or training "
-                            f"artifact is directly accessible at '{url}' without "
+                            f"A model artifact ({kind}) "
+                            f"is directly accessible at '{url}' without "
                             f"authentication (HTTP 200, {content_length} bytes). "
                             f"Exposed model weights allow adversaries to steal "
                             f"proprietary AI IP, conduct white-box attacks, "
@@ -628,7 +674,7 @@ class AIScanner(ScannerBase):
                             f"and extract embedded sensitive information."
                         ),
                         evidence=(
-                            f"GET {url} → HTTP 200; "
+                            f"GET {url} → HTTP 200; {kind}; "
                             f"Content-Length: {content_length}; "
                             f"Content-Type: {ct}"
                         ),
@@ -644,7 +690,9 @@ class AIScanner(ScannerBase):
                         cwe_id="CWE-552",
                         url=url,
                     ))
-                    self.attach_response_context(self.findings[-1], resp)
+                    # No response body is attached: that would download the file.
+                    self.findings[-1]["response_status"] = resp.status_code
+            resp.close()
 
     # ── General AI Header / Version Disclosure ────────────────────────────
 
@@ -656,7 +704,6 @@ class AIScanner(ScannerBase):
         AI_HEADER_PATTERNS = [
             r"x-(openai|anthropic|huggingface|cohere|mistral|llm|ai)-",
             r"x-model",
-            r"x-request-id.*gpt",
             r"openai-organization",
             r"openai-processing-ms",
         ]
@@ -701,6 +748,7 @@ class AIScanner(ScannerBase):
         Returns the response text, or None on failure.
         """
         timeout = timeout or self.timeout
+        self._last_prompt_seconds = 0.0
 
         # Format 1: OpenAI Chat Completions
         openai_payload = {
@@ -724,6 +772,7 @@ class AIScanner(ScannerBase):
                     headers={"Content-Type": ct},
                     timeout=timeout,
                 )
+                self._last_prompt_seconds = resp.elapsed.total_seconds()
                 time.sleep(self.delay)
                 if (resp.status_code in (200, 201) and resp.text
                         and not _is_html_document(resp.text)):
@@ -736,6 +785,7 @@ class AIScanner(ScannerBase):
             resp = self.session.get(
                 endpoint, params=query_payload, timeout=timeout
             )
+            self._last_prompt_seconds = resp.elapsed.total_seconds()
             time.sleep(self.delay)
             # A whole HTML page is the website answering, not a model reply.
             if (resp.status_code in (200, 201) and resp.text

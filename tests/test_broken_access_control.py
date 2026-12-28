@@ -92,8 +92,10 @@ def test_idor_connection_error_is_swallowed():
 
 @rmock.activate
 def test_idor_positive_finding_structure():
-    body = "A" * 300
-    rmock.add(rmock.GET, f"{TARGET}/item", body=body, status=200)
+    # Different IDs return different objects; an unknown ID has its own page.
+    for object_id, text in ((5, "alice order"), (6, "bruno order"), (2147480001, "no such object")):
+        rmock.add(rmock.GET, f"{TARGET}/item", body=f"<p>{text}</p>" * 20, status=200,
+                  match=[rmock.matchers.query_param_matcher({"id": str(object_id)})])
     s = make_scanner()
     s._check_idor(f"{TARGET}/item?id=5", "id", "5")
     assert len(s.findings) == 1
@@ -110,6 +112,7 @@ def test_idor_positive_finding_structure():
 
 @rmock.activate
 def test_path_traversal_signature_triggers_critical_finding():
+    rmock.add(rmock.GET, f"{TARGET}/view", body="ordinary page", status=200)   # baseline
     rmock.add(rmock.GET, f"{TARGET}/view",
               body="root:x:0:0:root:/root:/bin/bash\n", status=200)
     s = make_scanner()

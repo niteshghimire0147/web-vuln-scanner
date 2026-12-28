@@ -1,13 +1,13 @@
-# 🛡️ Web Vulnerability Scanner v2.1.0
+# 🛡️ Web Vulnerability Scanner (AWPTF) v2.1.3
 
 > **A modular, CI-ready Web + API + AI Security Testing Framework built for modern penetration testing and DevSecOps pipelines.**
 
 [![CI](https://github.com/niteshghimire0147/web-vuln-scanner/actions/workflows/ci.yml/badge.svg)](https://github.com/niteshghimire0147/web-vuln-scanner/actions)
-[![Version](https://img.shields.io/badge/Version-2.1.0-blue)]()
+[![Version](https://img.shields.io/badge/Version-2.1.3-blue)]()
 [![Python](https://img.shields.io/badge/Python-3.9%2B-blue?logo=python)](https://python.org)
 [![OWASP](https://img.shields.io/badge/OWASP-Top%2010%20%7C%20API%20%7C%20AI-red)](https://owasp.org)
 [![MITRE ATT&CK](https://img.shields.io/badge/MITRE-ATT%26CK%20Mapped-orange)](https://attack.mitre.org)
-[![Tests](https://img.shields.io/badge/Tests-421%20passing%2C%201%20skipped-brightgreen)]()
+[![Tests](https://img.shields.io/badge/Tests-526%20passing%2C%201%20skipped-brightgreen)]()
 [![License](https://img.shields.io/badge/License-MIT-green)](LICENSE)
 [![Authorized Use Only](https://img.shields.io/badge/Use-Authorized%20Testing%20Only-yellow)]()
 
@@ -25,7 +25,11 @@
 | ⚡ | Concurrent module execution (`--threads`, default 4) with per-module error isolation and reproducible, deduplicated output |
 | 🧾 | HTML Report (always) + optional JSON / Markdown / SARIF output |
 | 🐢 | Responsible rate-limit management — honours `Retry-After`, bounded backoff, per-host pause + authorized resume (no IP/MAC/proxy rotation) |
-| 🔐 | CI/CD Security Gate Support — configurable exit code threshold |
+| 🔐 | CI/CD Security Gate Support — configurable exit code threshold (`0` clean · `1` findings · `2` configuration error) |
+| ✅ | Evidence-based verification label on every finding (`confirmed` / `suspected` / `unverified`) with a recorded reason |
+| 🔁 | Declarative automation profiles, bounded scheduling, delta between runs and SARIF / JSON report import |
+| 🧑‍⚖️ | Optional, off-by-default advisory LLM review of uncertain findings (bring your own OpenAI-compatible provider) |
+| 🖥️ | [AWPTF Web Console](#awptf-web-console) — multi-user browser front end that runs this scanner unmodified |
 
 ---
 
@@ -44,9 +48,16 @@
 - [Payload System](#payload-system)
 - [False-Positive Filtering](#false-positive-filtering)
 - [Report Output](#report-output)
+- [Verification Status](#verification-status)
+- [Automation, Delta & Report Ingestion](#automation-delta--report-ingestion)
+- [Optional LLM Finding Verification](#optional-llm-finding-verification-bring-your-own-provider)
+- [Rate-Limit & Network Management](#rate-limit--network-management)
+- [Evaluation Results (DVWA)](#evaluation-results-dvwa)
+- [AWPTF Web Console](#awptf-web-console)
 - [Testing](#-testing)
 - [Safe Testing Environment](#safe-testing-environment)
 - [Tech Stack](#tech-stack)
+- [Changes Since 2.0](#changes-since-20)
 - [Known Limitations](#known-limitations)
 - [Roadmap](#roadmap)
 - [Key Highlights](#-key-highlights)
@@ -168,10 +179,10 @@ Each chain is mapped to MITRE ATT&CK tactics and OWASP categories. The `core/att
 |---|---|---|
 | `bac` | A01: Broken Access Control | IDOR, path traversal, forced browsing, HTTP verb tampering |
 | `crypto` | A02: Cryptographic Failures | HTTP usage, insecure cookies, missing HSTS, credential leakage |
-| `sqli` | A03: Injection | Error-based SQLi (time-based probes: see Known Limitations) |
+| `sqli` | A03: Injection | Error-based SQLi; time-based blind SQLi measured against a baseline and repeated |
 | `xss` | A03: Injection | Reflected XSS, payload injection, reflection validation |
 | `headers` | A05: Security Misconfiguration | Missing security headers (CSP, HSTS, X-Frame-Options, XCTO) |
-| `auth` | A07: Identification & Authentication Failures | Default credentials, JWT misconfiguration, weak sessions |
+| `auth` | A07: Identification & Authentication Failures | Default credentials through the real login form, missing lockout, unsigned or weakly signed JWTs, short session tokens |
 | `ssrf` | A10: Server-Side Request Forgery | Cloud metadata abuse, loopback, URL injection |
 
 **Not covered:** A04 Insecure Design, A06 Vulnerable Components, A08 Software & Data Integrity Failures and A09 Logging & Monitoring Failures have no dedicated module. (A06 version leakage is partially surfaced by `headers`/`info` as information disclosure.)
@@ -186,7 +197,7 @@ Each chain is mapped to MITRE ATT&CK tactics and OWASP categories. The `core/att
 | API2: Broken Authentication | Token bypass, session validation failure |
 | API3: Broken Object Property Level Authorization | *Not implemented* |
 | API4: Unrestricted Resource Consumption | Rate limit bypass, request flooding |
-| API5: Broken Function Level Authorization | Unauthorized endpoint method access |
+| API5: Broken Function Level Authorization | Admin functions that answer a GET (state-changing methods are never sent) |
 | API6: Unrestricted Access to Business Flows | *Not implemented* |
 | API7: SSRF | Covered by the `ssrf` module |
 | API8: Security Misconfiguration | CORS misconfig, debug exposure |
@@ -270,8 +281,11 @@ CVSS v3.1 Scoring              (CWE → title keyword → severity fallback)
 Attack Chain Correlation       (rule registry; each chain step must be a distinct finding)
         │
         ▼
-Report Generator               HTML (always) | JSON | Markdown
+Report Generator               HTML (always) | JSON | Markdown | SARIF 2.1.0
 ```
+
+Between the false-positive stage and attack-chain correlation, `core/verification.py` guarantees every
+finding an explicit `verification_status` and reason (see [Verification Status](#verification-status)).
 
 A module that raises an exception is reported in the summary (`module_errors`) and the scan continues.
 Results are merged in a fixed order, so the same target produces the same report regardless of
@@ -283,8 +297,9 @@ Results are merged in a fixed order, so the same target produces the same report
 cookies and well-known paths and do not need crawl results.
 
 **Endpoint-level modules** consume the forms and URL parameters discovered by `modules/crawler.py`.
-(`core/endpoint_manager.py` and `core/crawler.py` provide a richer endpoint registry but are not yet
-used by the CLI.)
+Forms keep the values a browser would send: hidden fields (anti-CSRF tokens), submit buttons and
+checkboxes are never overwritten with a payload. Forms that post to another origin, and logout forms,
+are not tested.
 
 **Vulnerability correlation** in `core/attack_chain.py` evaluates the deduplicated finding set against
 a rule registry (`CHAIN_RULES`). Rules match on a finding's title, type, evidence, CWE and OWASP ID
@@ -300,9 +315,11 @@ correlation only requires a new `ChainRule` entry.
 2. **Reflection validation** — XSS findings require the payload to appear unencoded; HTML-entity-encoded
    reflections (`&lt;script&gt;`) are rejected.
 
-**Current limitation:** the CLI pipeline calls `filter_findings()` without response bodies, so in a real
-scan it only removes findings already flagged `false_positive=True`. Wiring response capture into the
-pipeline is on the roadmap. Thresholds live in `config.yaml` (`false_positive.*`).
+Since v2.1.0 the active modules attach the response that triggered a finding
+(`ScannerBase.attach_response_context`: status, allow-listed headers, a bounded body excerpt), so the filter
+validates SQLi/XSS findings from that captured context instead of re-requesting the page. A candidate it
+cannot confirm is downgraded to `suspected` with a reason and is never silently dropped. Thresholds and
+body caps live in `config.yaml` (`false_positive.*`).
 
 ---
 
@@ -374,16 +391,15 @@ web-vuln-scanner/
 ├── main.py                       CLI entry point and scan orchestrator
 │
 ├── core/                         Engine layer
-│   ├── target.py                 Target metadata, scope enforcement
-│   ├── crawler.py                Enhanced crawler with endpoint management
-│   ├── endpoint_manager.py       Thread-safe endpoint registry and deduplication
 │   ├── scanner_engine.py         ThreadPoolExecutor-based module runner
 │   ├── result_collector.py       Thread-safe finding aggregator with dedup and CVSS
 │   ├── attack_chain.py           Vulnerability correlation and chain modeling
 │   ├── cvss.py                   CVSS v3.1 base score calculator
-│   ├── report.py                 HTML and JSON report generation
-│   ├── auth.py                   Authentication handler (cookies, headers, proxy)
-│   └── utils.py                  HTTP session factory, URL normalization, timing
+│   ├── verification.py           confirmed / suspected / unverified taxonomy + per-module classifiers
+│   ├── llm_verifier.py           Optional advisory LLM review (off by default)
+│   ├── delta.py                  Run-to-run comparison (new / resolved / changed)
+│   ├── rate_limit_manager.py     Per-host backoff, Retry-After handling, pause + authorized resume
+│   └── network_monitor.py        Connection-health diagnostics (never findings)
 │
 ├── modules/                      Scanner modules (one per vulnerability class)
 │   ├── scanner_base.py           Abstract base class — standardizes finding schema
@@ -398,12 +414,20 @@ web-vuln-scanner/
 │   ├── api_scanner.py            API Top 10 (2023) — BOLA, rate limits, CORS
 │   ├── ai_scanner.py             AI Top 10 (2025) — Prompt injection, model theft
 │   ├── crawler.py                Web crawler with form and parameter extraction
-│   └── false_positive_filter.py  Post-scan noise reduction
+│   ├── rate_limit_detector.py    Passive classification of 429 / Retry-After signals
+│   └── false_positive_filter.py  Post-scan verification of SQLi / XSS from captured responses
 │
 ├── reporter/                     Output layer
 │   ├── html_reporter.py          Interactive HTML dashboard with severity charts
 │   ├── json_reporter.py          Machine-readable structured JSON
-│   └── markdown_reporter.py      Human-readable Markdown format
+│   ├── markdown_reporter.py      Human-readable Markdown format
+│   └── sarif_reporter.py         SARIF 2.1.0 for GitHub Code Scanning and IDEs
+│
+├── ingest/                       SARIF / native-JSON report import and normalisation
+├── automation/                   Declarative profiles, bounded scheduler, state ledger
+├── awptf-web-console/            Separate web front end (FastAPI + React) that runs this scanner
+├── research/evaluation/          Local DVWA session file (holds a session cookie: do not publish)
+├── output/                       Generated reports (and recorded DVWA scans)
 │
 ├── utils/                        Shared infrastructure
 │   ├── logger.py                 Structured, color-coded logging (all output to stderr)
@@ -415,11 +439,9 @@ web-vuln-scanner/
 │   ├── sqli.txt                  SQL injection payloads (error-based, time-based, union)
 │   ├── xss.txt                   XSS payloads with reflection marker
 │   ├── ssrf.txt                  SSRF probe targets (loopback + cloud metadata)
-│   ├── bac.txt                   Forced browsing and IDOR probe paths
-│   ├── auth.txt                  Default credentials and auth bypass payloads
-│   └── paths.txt                 Information disclosure path list
+│   └── bac / auth / paths / lfi / cmdi / ssti / xxe   Reserved lists (not loaded by any module)
 │
-├── tests/                        pytest test suite with HTTP mocking
+├── tests/                        pytest suite (527 tests) with HTTP mocking
 ├── .github/workflows/ci.yml      CI: tests (Py 3.9–3.13), bandit, Docker build
 ├── pyproject.toml                Packaging + pytest/coverage/bandit/mypy config
 ├── Dockerfile                    Container image (non-root)
@@ -430,10 +452,9 @@ web-vuln-scanner/
 
 | Component | Responsibility |
 |---|---|
-| `main.py` | CLI argument parsing, session construction, scan phase orchestration, report dispatch |
-| `core/target.py` | Target representation, same-origin scope enforcement *(not yet used by the CLI)* |
-| `core/endpoint_manager.py` | Thread-safe endpoint deduplication registry *(not yet used by the CLI)* |
-| `core/scanner_engine.py` | `run_jobs()` — concurrent job runner with per-job session and error isolation (used by the CLI); legacy `ScannerEngine` adapter class |
+| `main.py` | CLI argument parsing, session construction, rate-limit guard, scan phase orchestration, ingestion, LLM review, delta, report dispatch |
+| `core/verification.py` | Assigns `verification_status` / `verification_reason` to every finding from evidence already captured |
+| `core/scanner_engine.py` | `run_jobs()` — concurrent job runner with per-job session and error isolation |
 | `core/result_collector.py` | Finding normalisation, URL-normalised deduplication, occurrence counts, CVSS scoring, deterministic ordering |
 | `core/attack_chain.py` | Rule-based correlation of findings into multi-step attack chains |
 | `core/cvss.py` | CVSS v3.1 base score calculator; preset chosen by CWE → keyword → severity, source recorded per finding |
@@ -480,14 +501,14 @@ python main.py --url <TARGET> [OPTIONS]
 
 Options:
   --url, -u         Target URL (required)
-  --modules         Comma-separated module list (default: all)
-                    headers,info,sqli,xss,bac,crypto,auth,ssrf,api,ai
+  --modules         Comma-separated module list (default: all enabled in config.yaml)
+                    headers,info,sqli,xss,bac,crypto,auth,ssrf,api,ai (or "all")
   --depth           Crawler recursion depth (default: 2)
   --max-pages       Maximum pages to crawl (default: 50)
   --timeout         HTTP request timeout in seconds (default: 10)
   --delay           Inter-request delay for rate limiting (default: 0)
   --threads         Modules run concurrently (default: 4, max 16; 1 = sequential)
-  --cookie          Session cookie string ("PHPSESSID=abc; security=low")
+  --cookie          Session cookie string ("PHPSESSID=abc; security=low"); sent to the target host only
   --header          Additional HTTP header — repeatable ("Name: Value")
   --proxy           HTTP/HTTPS proxy URL ("http://127.0.0.1:8080")
   -k, --insecure    Disable TLS certificate verification (verification is ON by default)
@@ -504,12 +525,21 @@ Options:
   --rate-limit-max-wait  Max single wait (s) before pausing the host for an authorized resume
   --rate-limit-max-events  Max rate-limit events recorded in the report ledger
   -w, --wordlist    Custom payload: file path, folder, or literal string
+  --llm-verify      Enable the optional advisory LLM review (off by default)
+  --llm-promote     Let a high-confidence LLM verdict change verification_status (implies --llm-verify)
   --fail-on         Exit code 1 threshold: critical / high / medium / none (default: high)
+  --version         Print the scanner version
   -v, --verbose     Enable verbose progress output
 
 Exit codes:
   0   No findings at or above --fail-on threshold
   1   Findings detected at or above threshold (security alert, not build failure)
+  2   Configuration / authorization failure (unknown module, rejected automation profile,
+      malformed imported report, --schedule without --schedule-max-runs)
+
+Defaults for --depth, --max-pages, --timeout, --delay and --threads come from the scan section of
+config.yaml; a flag always overrides the file. A module set to false under modules: is left out of
+"all", but still runs when it is named in --modules.
 ```
 
 ### Examples
@@ -595,6 +625,7 @@ The scanner is designed as a security gate in automated pipelines. All human-rea
 |---|---|
 | `0` | Scan complete — no findings at or above the configured threshold |
 | `1` | Security alert — findings detected at or above threshold |
+| `2` | Configuration or authorization failure (unknown module, rejected profile, malformed imported report) |
 
 ### `--fail-on` Threshold Control
 
@@ -660,11 +691,11 @@ python main.py -u https://staging.app.com --json --fail-on medium
 |---|---|---|
 | `headers` | A05:2021 | Missing CSP, HSTS, X-Frame-Options, X-Content-Type-Options, Referrer-Policy |
 | `info` | A05:2021 | 25+ sensitive path probes, stack trace and verbose error detection |
-| `sqli` | A03:2021 | Error-based (20+ DB signatures) + time-based blind, database fingerprinting |
+| `sqli` | A03:2021 | Error-based (18 database-specific signatures) + time-based blind (baseline, repeat and control request) |
 | `xss` | A03:2021 | Reflected XSS, 8 payload variants, unescaped reflection validation |
 | `bac` | A01:2021 | IDOR, path traversal, forced browsing, HTTP verb tampering |
 | `crypto` | A02:2021 | Plaintext HTTP transmission, cookie flag analysis, absent HSTS |
-| `auth` | A07:2021 | Default credential enumeration, lockout bypass, JWT algorithm confusion |
+| `auth` | A07:2021 | Default credentials, missing lockout, unsigned JWTs, common HMAC secrets (checked offline), session-token entropy |
 | `ssrf` | A10:2021 | Cloud metadata probing (AWS/GCP/Azure), loopback injection, header-based SSRF |
 | `api` | API Top 10 (2023) | BOLA, broken auth, rate limiting absence, CORS misconfiguration, shadow APIs |
 | `ai` | AI Top 10 (2025) | Prompt injection, insecure output handling, model theft, supply chain exposure |
@@ -673,20 +704,20 @@ python main.py -u https://staging.app.com --json --fail-on medium
 
 ## Payload System
 
-Each injection module automatically loads payloads from a matching file in `data/` — no configuration required.
+The `sqli`, `xss` and `ssrf` modules load payloads from a matching file in `data/` — no configuration required. The other modules use built-in lists.
 
 | Module | Default file | Contents |
 |---|---|---|
 | `sqli` | `data/sqli.txt` | Error-based, time-based blind, union-based payloads |
 | `xss` | `data/xss.txt` | Reflected XSS payloads with embedded reflection marker |
 | `ssrf` | `data/ssrf.txt` | Loopback, IPv6, cloud metadata probe URLs |
-| `bac` | `data/bac.txt` | Admin panel paths and IDOR parameter probes |
-| `auth` | `data/auth.txt` | Default credentials and auth bypass payloads |
-| `info` | `data/paths.txt` | Sensitive file and debug endpoint paths |
+
+At most 12 error-based and 12 time-based SQLi payloads are sent per target. A custom list without a
+time-based payload (`SLEEP`, `WAITFOR`, ...) turns the time-based check off.
 
 ### Custom Payloads (`-w`)
 
-The `-w` / `--wordlist` flag overrides the default `data/` files for all active injection modules:
+The `-w` / `--wordlist` flag overrides the default `data/` files for `sqli`, `xss` and `ssrf`:
 
 ```bash
 # Single literal payload (no file needed)
@@ -744,7 +775,7 @@ false_positive:
 
 ---
 
-All reports are saved to the `output/` folder automatically. **HTML is always generated.** JSON and Markdown are optional extras.
+All reports are saved to the `output/` folder automatically. **HTML is always generated.** JSON, Markdown and SARIF are optional extras.
 
 ```bash
 # Default — HTML only, auto-named
@@ -765,12 +796,13 @@ python main.py -u http://target.com -o myreport --json --markdown
 | HTML | always on | Client deliverables, severity dashboard, CVSS, attack chains (all content HTML-escaped) |
 | JSON | `--json` | SIEM ingestion, CI/CD pipeline integration, custom automation |
 | Markdown | `--markdown` | Documentation, ticket creation, peer review |
+| SARIF 2.1.0 | `--sarif` | GitHub Code Scanning, IDE viewers |
 
 ### Sample Terminal Output
 
 ```
   +==================================================================+
-  |       Web Application Vulnerability Scanner  v2.1.0             |
+  |       Web Application Vulnerability Scanner  v2.1.3             |
   |  OWASP Web Top 10 (2021) · API Top 10 (2023) · AI Top 10 (2025)|
   |  *** AUTHORIZED TESTING ONLY ***                                 |
   +==================================================================+
@@ -803,7 +835,8 @@ python main.py -u http://target.com -o myreport --json --markdown
 ## 🧪 Testing
 
 ```
-200 / 200 tests passing
+526 passed, 1 skipped   (scanner)  ·  107 passed (web console back end)  ·  14 passed (web console front end)
+Coverage: 86% of the scanner, statements and branches (pytest --cov)
 ```
 
 ```bash
@@ -811,25 +844,31 @@ pip install -r requirements-dev.txt
 pytest --cov          # settings in pyproject.toml
 ```
 
+The one skipped test validates the SARIF output against the official SARIF 2.1.0 schema, which is not
+bundled with the repository; a structural-subset schema in `tests/fixtures/` is checked instead.
+
 | Test Module | Coverage |
 |---|---|
-| `test_sql_injection.py` | Error-based and time-based blind SQLi detection, form and URL parameter injection |
-| `test_xss_scanner.py` | Reflected XSS reflection, script context detection, hidden input skipping |
-| `test_header_auditor.py` | Missing header detection, server leakage, weak CSP flagging |
-| `test_info_disclosure.py` | Sensitive path probing, stack trace detection, SPA false-positive suppression |
-| `test_false_positive_filter.py` | SQL error signature validation, XSS reflection confirmation, baseline comparison |
-| `test_post_processing.py` | CVSS preset selection, collector, MITRE mapping, TLS flag, cookie CWEs, report escaping |
-| `test_attack_chain.py` | Whole-word matching, distinct-step rule, regression for false chains |
-| `test_engine_and_dedup.py` | Job ordering, error isolation, session cloning, URL normalisation, dedup merging |
+| `test_sql_injection.py`, `test_xss_scanner.py` | Error-based / time-based SQLi, reflected XSS, verbatim-reflection rules |
+| `test_header_auditor.py`, `test_info_disclosure.py` | Header checks, sensitive paths, SPA catch-all suppression |
+| `test_broken_access_control.py`, `test_broken_auth.py`, `test_ssrf_scanner.py` | BAC, authentication and SSRF modules (mocked HTTP) |
+| `test_api_scanner.py`, `test_ai_scanner.py` | API Top 10 and AI/LLM Top 10 modules, soft-404 and AI-shape discovery |
+| `test_false_positive_filter.py`, `test_phase1_response_context.py`, `test_phase21_evidence_capture.py` | SQL signature validation, reflection confirmation, response-context capture |
+| `test_phase2_verification.py`, `test_phase22_classification.py` | confirmed / suspected / unverified taxonomy and per-module classifiers |
+| `test_post_processing.py`, `test_attack_chain.py`, `test_phase4_predicates.py` | CVSS presets, collector, MITRE mapping, attack-chain rules and evidence predicates |
+| `test_engine_and_dedup.py`, `test_phase7_ingest_dedup.py` | Job ordering, error isolation, URL normalisation, dedup, idempotent import |
+| `test_phase5_llm_verifier.py` | Redaction, prompt framing, advisory vs. promotion mode, provider failures |
+| `test_phase6_sarif.py`, `test_phase9_reporting.py` | SARIF structure, rate-limit / network report blocks |
+| `test_phase7_automation.py`, `test_phase7_cli.py`, `test_phase7_delta*.py`, `test_phase9_cli.py` | Profiles, scheduling, ledger, delta, exit codes |
+| `test_v213_regressions.py` | One test per defect fixed in v2.1.3, plus an end-to-end scan of a small server on 127.0.0.1 |
+| `test_phase9_rate_limit.py`, `test_phase9_network_monitor.py`, `test_phase9_crawler_logout.py`, `test_phase9_integration.py` | Backoff, pause rules, network events, logout-URL skipping |
 
-All tests use HTTP response mocking (`responses` library) — no live network required.
-
-**Module coverage:** every scanner module now has software-quality unit tests
-(mocked HTTP, synthetic fixtures, no live scanning). Line coverage: crawler 93%,
-ssrf 91%, bac 64%, auth 62%, api 35%, ai 38%; project total 55%. The active
-attack-probe methods are intentionally excluded — see
-[tests/MODULE_TEST_PLAN.md](tests/MODULE_TEST_PLAN.md). Note: unit-test coverage
-measures code correctness, not vulnerability-detection accuracy.
+Tests use HTTP response mocking (`responses` library); one end-to-end test talks to a server it starts on
+127.0.0.1. No external network is required.
+Unit-test coverage measures code correctness, **not** vulnerability-detection accuracy; see
+[Evaluation Results (DVWA)](#evaluation-results-dvwa) for the lab measurements and
+[tests/MODULE_TEST_PLAN.md](tests/MODULE_TEST_PLAN.md) for per-module notes (its coverage figures are from
+an earlier release).
 
 ---
 
@@ -861,7 +900,7 @@ Recommended lab targets: [DVWA](http://dvwa.co.uk/), [WebGoat](https://owasp.org
 
 | Component | Technology |
 |---|---|
-| Language | Python 3.9+ |
+| Language | Python 3.9+ (CI matrix: 3.9 – 3.13) |
 | HTTP Client | requests ≥ 2.31.0 |
 | HTML Parsing | beautifulsoup4 ≥ 4.12.0 |
 | Configuration | PyYAML ≥ 6.0 |
@@ -1016,24 +1055,67 @@ is auditable and reversible. Leaving it off keeps the deterministic verification
 taxonomy fully reproducible; the two modes (advisory-only vs. promotion) can be
 compared directly.
 
-## Fixed in 2.1.0 (in progress)
+## Evaluation Results (DVWA)
 
-| Area | Was | Now |
-|---|---|---|
-| False positives | The CLI called the FP filter without response bodies, so it never validated SQLi/XSS findings in a real scan | Active modules attach response context (`ScannerBase.attach_response_context`); the FP stage runs after collection and labels SQLi/XSS findings `confirmed` / `suspected` from the response body — candidates it cannot confirm are downgraded, never silently dropped |
-| Verification | Findings had no confidence signal | Every finding carries `verification_status` (`confirmed`/`suspected`/`unverified`) + reason, surfaced in all reporters and the summary |
-| Attack chains | Chains fired on finding-name keywords alone | Rules can require evidence predicates (field/regex/negation) and `confirmed` steps; chains without matching evidence are not emitted, and each emitted chain carries an `evidence` explanation. Predicate-less rules are unchanged |
+Recorded scans of a local DVWA container at its three security levels (authenticated session passed with
+`--cookie`; reports in `output/dvwa_<level>.{html,json,sarif}`), made with scanner v2.1.1:
+
+| Measure | Low | Medium | High |
+|---|---|---|---|
+| Findings | 24 | 22 | 15 |
+| Confirmed / suspected | 17 / 7 | 16 / 6 | 13 / 2 |
+| SQL injection (confirmed) | 2 | 1 | 0 |
+| Attack chains | 1 | 1 | 1 |
+
+**One finding per level is known to be false.** These scans reported a CRITICAL, confirmed path traversal on
+`/instructions.php?doc=`. The recorded response holds no file content: v2.1.1 matched the word `localhost`
+in the page text. The traversal on `/vulnerabilities/fi/` (low and medium) is real, with `/etc/passwd` lines
+in the evidence. v2.1.3 matches file-content patterns that are absent from a baseline page, and a regression
+test covers this case. The table shows what v2.1.1 reported; DVWA has not been re-scanned since.
+
+The earlier v2.1.0 run reported the same 13 findings at every level and no SQLi/XSS because the crawler
+followed `logout.php` and ended its own session; v2.1.1 fixed that. Precision on DVWA is not yet scored
+(the extra positives still need ground-truth labels), and OWASP Juice Shop and WebGoat have not been
+scanned yet. A scan of a production site with v2.1.1 measured about 26% precision, which led to the
+v2.1.2 precision fixes below.
+
+## Changes Since 2.0
+
+| Release | Highlights |
+|---|---|
+| **2.1.0** | Response-context capture and verification taxonomy; attack-chain rules with evidence predicates; optional advisory LLM review; SARIF 2.1.0 output; automation profiles, scheduling, report import and delta; rate-limit and network management |
+| **2.1.1** | Crawler no longer follows logout / sign-out URLs; rate-limit auto-pause only on HTTP 429 or 503 with `Retry-After` (not on 403) |
+| **2.1.2** | Precision release: XSS needs the exact payload reflected unencoded; soft-404 detection for API checks; 403-sibling baseline for info disclosure; stricter PHP error, AI-endpoint, HSTS and cookie rules; attack-chain false-chain fixes; cookie values are never written to reports |
+| **2.1.3** | Fixes from a line-by-line code review. Safety: no state-changing requests to admin paths, no off-origin forms, cookies sent to the target only, API check honours `--proxy`. Detection: CSRF tokens preserved, time-based SQLi with a baseline, content-based path traversal and SSRF evidence, real login forms. Unused legacy engine removed. See `CHANGELOG.md` |
+
+## AWPTF Web Console
+
+[`awptf-web-console/`](awptf-web-console/) is a separate application (FastAPI + React) that adds
+multi-user access, shared targets, a live scan log, scan comparison, report downloads and an audit trail
+on top of this scanner. It runs the released CLI as a subprocess and never imports scanner code, so
+detection is identical in a pipeline and in the console. Security notes: Argon2id password hashes,
+short-lived JWTs, roles (admin / operator / viewer), server-side scope validation that refuses private,
+loopback, link-local and metadata addresses (re-checked before every scan), encrypted-at-rest session
+cookies and redaction of secrets from stored findings and downloads. Failed logins are throttled, refresh
+tokens work once and are revoked on logout, self-registration is off in production by default, and a
+production instance refuses to start with a default or short signing key. The console is still pinned to
+scanner **v2.1.2**: it does not have the v2.1.3 scanner fixes until its submodule is updated.
+See its README and `docs/SECURITY.md`.
 
 ## Known Limitations
 
 | Area | Limitation |
 |---|---|
-| SQLi | Time-based probes are skipped whenever a payload list is loaded, and `data/sqli.txt` is loaded by default — so time-based detection does not run in a default scan. Time-based findings record only an absolute elapsed time (no baseline/delta), so they classify as `unverified` |
+| SQLi | Time-based findings are always `suspected`: a delay is evidence, not proof. At most 12 payloads of each kind are tried per target |
+| Session token entropy | Estimated from one cookie's length and alphabet, so it finds short tokens, not long predictable ones |
+| Default credentials | Needs an HTML login form or conventional field names; a JavaScript-only login is not driven |
+| Measured accuracy | v2.1.2 and v2.1.3 have not been re-run on DVWA or the production site, so their precision and recall are unknown |
+| Console | Pinned to scanner v2.1.2; login throttling is per client address, so guessing spread over many addresses is not stopped; an access token stays valid up to 15 minutes after logout; the session cookie appears in the scanner's argv while a scan runs |
 | BAC / BOLA confirmation | `bac` IDOR/forced-browsing/verb-tampering and `api` BOLA stay `suspected`: a `confirmed` verdict needs sensitive-content-marker extraction (BAC) or a second identity/baseline (BOLA), both out of scope this release. Reported honestly rather than inflated to `confirmed` |
-| Payload files | `data/lfi.txt`, `cmdi.txt`, `ssti.txt`, `xxe.txt` are not used by any module |
+| Payload files | `data/bac.txt`, `auth.txt`, `paths.txt`, `lfi.txt`, `cmdi.txt`, `ssti.txt`, `xxe.txt` are not loaded by any module |
 | Crawling | Depth-limited; JavaScript-rendered SPAs (React, Vue, Angular) require supplemental tooling (Playwright/Selenium) |
 | XSS | Reflection-based detection only; DOM-based and stored XSS require runtime execution or two-phase retrieval |
-| Authentication | Session cookie passthrough only — no login form automation or MFA handling |
+| Authentication | Session cookie passthrough only: the scanner does not log in for an authenticated scan, renew tokens or handle MFA |
 | CSRF | Out of scope; requires browser-context execution |
 | Stored XSS | Excluded; two-phase submit-retrieve approach carries persistence risk on production targets |
 
@@ -1042,10 +1124,14 @@ compared directly.
 ## Roadmap
 
 - [ ] JavaScript-rendered SPA support via Playwright integration
-- [ ] SARIF output format for GitHub Code Scanning native integration
+- [x] SARIF output format for GitHub Code Scanning native integration (v2.1.0)
+- [x] Run-to-run delta reporting (`--delta`, v2.1.0)
+- [ ] Vendor the official SARIF 2.1.0 schema so the skipped schema test can run
+- [x] Time-based SQLi with a baseline; unused legacy `core/` engine files removed (v2.1.3)
+- [ ] Re-scan DVWA and the production site with v2.1.3 to measure precision and recall
+- [ ] Wire or remove the unused payload lists (LFI, command injection, SSTI, XXE)
 - [ ] YAML-defined custom scan rule engine (no Python required)
 - [ ] GraphQL introspection and schema enumeration module
-- [ ] Continuous scanning mode with delta-only reporting
 - [ ] Stored XSS detection via sandboxed two-phase approach
 - [ ] Subdomain enumeration for expanded attack surface discovery
 - [ ] WebSocket security testing module

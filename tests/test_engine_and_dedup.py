@@ -12,8 +12,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(__file__)))
 import pytest
 import requests
 
-from core.scanner_engine import run_jobs, clone_session, _eps_to_url_params
-from core.endpoint_manager import Endpoint
+from core.scanner_engine import run_jobs, clone_session
 from core.result_collector import ResultCollector, normalise_url
 
 
@@ -104,16 +103,6 @@ def test_clone_session_is_independent():
     c.cookies.set("only", "clone")
     assert "X-Only-Clone" not in base.headers
     assert base.cookies.get("only") is None
-
-
-# ── _eps_to_url_params (previously returned the wrong shape) ──────────────────
-
-def test_eps_to_url_params_one_entry_per_param():
-    eps = [Endpoint(url="http://t.local/s", method="GET", params={"q": "1", "page": "2"}),
-           Endpoint(url="http://t.local/p", method="POST", params={"x": "1"})]
-    out = _eps_to_url_params(eps)
-    assert sorted(o["param_name"] for o in out) == ["page", "q"]
-    assert all({"url", "param_name", "original_value"} <= set(o) for o in out)
 
 
 # ── normalise_url ─────────────────────────────────────────────────────────────

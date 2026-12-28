@@ -212,9 +212,8 @@ CHAIN_RULES: list[ChainRule] = [
             (),  # step 0 (SSRF) — keyword match is sufficient
             (EvidencePredicate(
                 field="response_body_excerpt",
-                match=(r"AccessKeyId|SecretAccessKey|ami-id|instance-id|"
-                       r"securityCredentials|computeMetadata|"
-                       r"metadata\.google\.internal"),
+                match=(r"AccessKeyId|SecretAccessKey|\bami-id\b|\binstance-id\b|"
+                       r"Metadata-Flavor|\"access_token\"\s*:"),
                 regex=True),),
         ),
     ),

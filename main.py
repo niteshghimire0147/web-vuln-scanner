@@ -1,5 +1,5 @@
 """
-main.py - Web Application Vulnerability Scanner v2.1.2
+main.py - Web Application Vulnerability Scanner v2.1.3
 
 Scans web applications for:
   OWASP Web Application Top 10 (2021)
@@ -9,9 +9,9 @@ Scans web applications for:
 AUTHORIZED TESTING ONLY - Always obtain written permission before scanning.
 
 Usage:
-    python main.py --url http://localhost:8080 --format html -v
+    python main.py --url http://localhost:8080 -v
     python main.py --url http://target.com --depth 2 --modules sqli,xss,headers,bac,crypto
-    python main.py --url http://api.target.com --modules api,ai --format all
+    python main.py --url http://api.target.com --modules api,ai --json --markdown --sarif
     python main.py --url http://target.com --cookie "PHPSESSID=abc123" -o report
 """
 import sys
@@ -57,6 +57,10 @@ from automation             import (load_profile, AutomationRunner, ScanOutcome,
                                     normalize_target)
 from automation             import state as _auto_state
 from automation.execution_history import worst_exit_code
+from agentic.approval       import ApprovalError, approve_action
+from agentic.profile        import (AgenticProfile, load_agentic_profile,
+                                    ProfileError as AgenticProfileError)
+from agentic                import replay as _agentic_replay
 
 log = get_logger(__name__)
 
@@ -74,7 +78,7 @@ try:
 except ImportError:
     C_GREEN = C_RED = C_YELLOW = C_CYAN = C_BOLD = C_RESET = C_MAGENTA = C_BLUE = ""
 
-VERSION = "2.1.2"
+VERSION = "2.1.3"
 MAX_THREADS = 16
 BANNER = f"""\
 {C_CYAN}{C_BOLD}
@@ -187,6 +191,14 @@ def post_process(findings: list, fp_config: object = None) -> tuple[list, list, 
     return scored, chains, summary
 
 
+def _cookie_domain(url: str) -> str:
+    """Cookie-jar domain for the target host. A cookie without a domain is sent to
+    every host, so an off-site redirect would leak the operator's session."""
+    host = (urlparse(url or "").hostname or "").lower()
+    # http.cookiejar stores dotless hosts ("localhost") under "<host>.local".
+    return f"{host}.local" if host and "." not in host and ":" not in host else host
+
+
 def build_session(args: argparse.Namespace) -> requests.Session:
     session = requests.Session()
     # TLS certificates are verified unless the user explicitly opts out.
@@ -197,10 +209,11 @@ def build_session(args: argparse.Namespace) -> requests.Session:
         ),
     })
     if args.cookie:
+        domain = _cookie_domain(getattr(args, "url", ""))
         for cookie in args.cookie.split(";"):
             if "=" in cookie:
                 name, _, value = cookie.strip().partition("=")
-                session.cookies.set(name.strip(), value.strip())
+                session.cookies.set(name.strip(), value.strip(), domain=domain)
     if args.header:
         for h in args.header:
             if ":" in h:
@@ -264,6 +277,7 @@ def run_scan(args: argparse.Namespace, collect: bool = False):
     netctx       = _install_rate_limit(session, args)
     all_findings = []
     start_time   = time.time()
+    started_iso  = _auto_state.now_iso()
     threads      = max(1, min(int(getattr(args, "threads", 4) or 1), MAX_THREADS))
 
     # Options shared by every module. Each job receives its own cloned
@@ -462,6 +476,25 @@ def run_scan(args: argparse.Namespace, collect: bool = False):
               file=sys.stderr)
         summary["delta_counts"] = dc
 
+    # Agentic plane (Phase 2): the usage block and the supplementary delta are
+    # added only with --agentic on — omitted entirely when off, so the report
+    # stays byte-identical to v2.1.3 (docs/AGENTIC_DESIGN.md §E, §D).
+    agentic_usage: Optional[dict] = None
+    agentic_delta: Optional[dict] = None
+    if getattr(args, "agentic", False):
+        agentic_usage = _agentic_replay.agentic_usage_block(
+            getattr(args, "_agentic_profile", None))
+        if getattr(args, "delta", False):
+            agentic_delta = _compute_agentic_delta(args, all_findings)
+            if agentic_delta.get("available"):
+                print(f"  {C_BOLD}Agentic delta{C_RESET}  : "
+                      f"previous {agentic_delta['previous_run_id']} · "
+                      f"findings {agentic_delta['findings_delta']:+d} · "
+                      f"absent = {agentic_delta['absent']}", file=sys.stderr)
+            else:
+                print(f"  {C_BOLD}Agentic delta{C_RESET}  : {agentic_delta['reason']}",
+                      file=sys.stderr)
+
     # Rate-limit / network diagnostics (Phase 9). Separate from findings — a timeout
     # or a server restriction is never a vulnerability. Timing is runtime diagnostics;
     # the findings/summary/chains/delta above remain deterministic.
@@ -487,7 +520,8 @@ def run_scan(args: argparse.Namespace, collect: bool = False):
         print(f"  {C_RED}Module errors  : {len(module_errors)} "
               f"({', '.join(module_errors)}){C_RESET}", file=sys.stderr)
     _write_output(all_findings, args, chains=chains, summary=summary, delta=delta,
-                  base=base, network=network)
+                  base=base, network=network, agentic_usage=agentic_usage,
+                  agentic_delta=agentic_delta)
 
     fail_on   = getattr(args, "fail_on", "high")
     fail_sevs = _FAIL_SEVERITIES.get(fail_on, {"CRITICAL", "HIGH"})
@@ -500,7 +534,7 @@ def run_scan(args: argparse.Namespace, collect: bool = False):
 
     # Record this run in the automation ledger when delta/automation is in play.
     if getattr(args, "delta", False) or getattr(args, "_automation", False):
-        _record_ledger(args, base, summary, exit_code)
+        _record_ledger(args, base, summary, exit_code, started_iso)
 
     if collect:
         return {"exit_code": exit_code, "base": base, "findings": all_findings,
@@ -535,8 +569,27 @@ def _compute_delta(args: argparse.Namespace, findings: list) -> dict:
     return compute_delta(findings, previous)
 
 
+def _compute_agentic_delta(args: argparse.Namespace, findings: list) -> dict:
+    """The agentic half of ``--delta`` (docs/AGENTIC_DESIGN.md §D).
+
+    It reads the agentic ledger (``output/.agentic/state.json``) — a different
+    file from the native automation ledger — and reports the agentic change
+    separately. A finding absent from a later run is "not observed", never
+    "resolved".
+    """
+    out_dir = _output_dir()
+    state = _agentic_replay.load_state(out_dir)
+    previous = _agentic_replay.previous_run(state, target=args.url)
+    agentic = [f for f in findings if f.get("source") == "agentic"]
+    current = {
+        "findings_count": len(agentic),
+        "verification_summary": verification_counts(agentic) if agentic else {},
+    }
+    return _agentic_replay.agentic_delta(previous, current)
+
+
 def _record_ledger(args: argparse.Namespace, base: str, summary: dict,
-                   exit_code: int) -> None:
+                   exit_code: int, started: Optional[str] = None) -> None:
     out_dir = _output_dir()
     state_file = _auto_state.state_path(out_dir)
     st = _auto_state.load_state(state_file)
@@ -549,7 +602,7 @@ def _record_ledger(args: argparse.Namespace, base: str, summary: dict,
     _auto_state.record_run(
         st, _ledger_key(args),
         profile=getattr(args, "_profile_name", None) or "cli",
-        target=args.url, started=now, completed=now,
+        target=args.url, started=started or now, completed=now,
         exit_code=exit_code, report_ref=report_ref,
         findings_summary=summary.get("severity_counts", {}),
         verification_summary=summary.get("verification_counts", {}),
@@ -598,6 +651,8 @@ def _write_output(
     delta: Optional[dict] = None,
     base: Optional[str] = None,
     network: Optional[dict] = None,
+    agentic_usage: Optional[dict] = None,
+    agentic_delta: Optional[dict] = None,
 ) -> None:
     from reporter import JsonReporter, HtmlReporter, MarkdownReporter, SarifReporter
     base = base or _compute_base(args)
@@ -615,6 +670,10 @@ def _write_output(
         data["delta"] = delta
     if network is not None:
         data["network"] = network
+    if agentic_usage is not None:
+        data["agentic_usage"] = agentic_usage
+    if agentic_delta is not None:
+        data["agentic_delta"] = agentic_delta
     # HTML is always generated
     path = HtmlReporter().save(data, f"{base}.html")
     log.info("%s[+] HTML  : %s%s", C_GREEN, path, C_RESET)
@@ -630,9 +689,36 @@ def _write_output(
         log.info("%s[+] SARIF : %s%s", C_GREEN, path, C_RESET)
 
 
+def _config_number(cfg, key: str, default, cast, minimum):
+    """A numeric config.yaml value, or *default* (with a warning) when unusable."""
+    raw = cfg.get(key, default)
+    try:
+        value = cast(raw)
+    except (TypeError, ValueError):
+        value = None
+    if value is None or isinstance(raw, bool) or value < minimum:
+        log.warning("config.yaml: %s=%r is invalid; using %s", key, raw, default)
+        return default
+    return value
+
+
+def enabled_modules(cfg=None) -> list:
+    """Modules that ``--modules all`` runs: every one not switched off in config.yaml."""
+    cfg = cfg if cfg is not None else load_config()
+    return [m for m in ALL_MODULES if cfg.get(f"modules.{m}", True) is not False]
+
+
 def build_parser() -> argparse.ArgumentParser:
+    # config.yaml supplies the defaults; a command-line flag always wins.
+    cfg       = load_config()
+    depth     = _config_number(cfg, "scan.depth", 2, int, 0)
+    max_pages = _config_number(cfg, "scan.max_pages", 50, int, 1)
+    timeout   = _config_number(cfg, "scan.timeout", 10, int, 1)
+    delay     = _config_number(cfg, "scan.delay", 0.0, float, 0)
+    threads   = _config_number(cfg, "scan.threads", 4, int, 1)
     parser = argparse.ArgumentParser(
         prog="web-vuln-scanner",
+        allow_abbrev=False,      # e.g. --agentic-approve must NOT abbreviate
         description=(
             "OWASP Web Top 10 (2021) - API Top 10 (2023) - AI Top 10 (2025)\n"
             "AUTHORIZED TESTING ONLY"
@@ -664,23 +750,25 @@ Examples:
     parser.add_argument("--url", "-u", required=False,
                         help="Target URL (required unless --automation is used)")
     parser.add_argument("--modules", default="all",
-                        help=f"Comma-separated modules. Options: {','.join(ALL_MODULES)}")
-    parser.add_argument("--depth", type=int, default=2,
-                        help="Crawler depth (default: 2)")
-    parser.add_argument("--max-pages", type=int, default=50, dest="max_pages",
-                        help="Maximum pages to crawl (default: 50)")
-    parser.add_argument("--timeout", type=int, default=10,
-                        help="HTTP timeout in seconds (default: 10)")
-    parser.add_argument("--delay", type=float, default=0.0,
-                        help="Delay between requests in seconds (default: 0)")
+                        help=(f"Comma-separated modules. Options: {','.join(ALL_MODULES)}. "
+                              "'all' (default) runs every module enabled in config.yaml; "
+                              "a module named here runs even if disabled there."))
+    parser.add_argument("--depth", type=int, default=depth,
+                        help="Crawler depth (default: %(default)s)")
+    parser.add_argument("--max-pages", type=int, default=max_pages, dest="max_pages",
+                        help="Maximum pages to crawl (default: %(default)s)")
+    parser.add_argument("--timeout", type=int, default=timeout,
+                        help="HTTP timeout in seconds (default: %(default)s)")
+    parser.add_argument("--delay", type=float, default=delay,
+                        help="Delay between requests in seconds (default: %(default)s)")
     parser.add_argument("--cookie",
                         help="Session cookies (e.g. 'PHPSESSID=abc; role=admin')")
     parser.add_argument("--header", action="append", metavar="NAME:VALUE",
                         help="Extra HTTP header (repeatable)")
     parser.add_argument("--proxy",
                         help="HTTP/HTTPS proxy URL (e.g. http://127.0.0.1:8080)")
-    parser.add_argument("--threads", type=int, default=4,
-                        help=("Maximum modules run concurrently (default: 4, "
+    parser.add_argument("--threads", type=int, default=threads,
+                        help=("Maximum modules run concurrently (default: %(default)s, "
                               f"max: {MAX_THREADS}; 1 = sequential). Each module's "
                               "own requests stay sequential and honour --delay."))
     parser.add_argument("--llm-verify", action="store_true", default=False, dest="llm_verify",
@@ -790,9 +878,145 @@ Examples:
             "Omit to use built-in data/<module>.txt files automatically."
         ),
     )
+    # ── Agentic exploration plane (Layer 2) — off by default ─────────────────
+    # See docs/AGENTIC_DESIGN.md. Phase 1 wires the opt-in flags and the two
+    # run-start guards; the orchestrator is added in Phase 3.
+    parser.add_argument("--agentic", action="store_true", default=False,
+                        help="Enable the agentic exploration plane (Layer 2). "
+                             "Off by default; existing behaviour is unchanged.")
+    parser.add_argument("--agentic-interactive", action="store_true",
+                        default=False, dest="agentic_interactive",
+                        help="Prompt on stderr before each state-changing agentic "
+                             "action (timeout = deny). Without it, state-changing "
+                             "actions are denied. Not allowed with --schedule.")
+    parser.add_argument("--fail-on-include",
+                        choices=["native", "agentic", "both"],
+                        default="native", dest="fail_on_include",
+                        help="Which findings count toward --fail-on "
+                             "(default: native). 'agentic'/'both' require --agentic.")
+    parser.add_argument("--agentic-profile", metavar="PATH", default=None,
+                        dest="agentic_profile",
+                        help="Declarative agentic profile (data-only YAML; same "
+                             "validation as an automation profile). Requires --agentic.")
+    parser.add_argument("--agentic-max-steps", metavar="N", type=int, default=None,
+                        dest="agentic_max_steps",
+                        help="Override the agentic max_steps budget cap. "
+                             "Requires --agentic.")
+    parser.add_argument("--agentic-replay", metavar="RUN_ID", default=None,
+                        dest="agentic_replay",
+                        help="Replay a recorded run (recorded LLM responses and "
+                             "approval decisions only; no target requests). "
+                             "Requires --agentic.")
+    parser.add_argument("--agentic-approve-action", nargs=2, default=None,
+                        metavar=("ACTION_ID", "RUN_ID"),
+                        dest="agentic_approve_action",
+                        help="Approve ONE exact pending action_id in RUN_ID's queue "
+                             "and exit. Per-action only: no patterns, no wildcards, "
+                             "no host/path globs.")
     parser.add_argument("--version", action="version",
                         version=f"%(prog)s {VERSION}")
     return parser
+
+
+# Flags that only make sense with the agentic plane enabled (§E).
+_AGENTIC_ONLY_FLAGS = (
+    ("agentic_profile", "--agentic-profile"),
+    ("agentic_max_steps", "--agentic-max-steps"),
+    ("agentic_replay", "--agentic-replay"),
+)
+
+
+def _agentic_guard(args: argparse.Namespace) -> int:
+    """Run-start validation for agentic opt-in flags.
+
+    Returns 2 if an invalid combination is requested (configuration error),
+    else 0. See docs/AGENTIC_DESIGN.md §C, §E and §H.2.
+    """
+    if getattr(args, "fail_on_include", "native") in ("agentic", "both") \
+            and not getattr(args, "agentic", False):
+        log.error("--fail-on-include %s requires --agentic", args.fail_on_include)
+        return 2
+    if getattr(args, "agentic_interactive", False) and getattr(args, "schedule", None) is not None:
+        log.error("--agentic-interactive cannot be combined with --schedule")
+        return 2
+    for attr, flag in _AGENTIC_ONLY_FLAGS:
+        if getattr(args, attr, None) is not None and not getattr(args, "agentic", False):
+            log.error("%s requires --agentic", flag)
+            return 2
+    max_steps = getattr(args, "agentic_max_steps", None)
+    if max_steps is not None and int(max_steps) < 1:
+        log.error("--agentic-max-steps must be >= 1")
+        return 2
+    return 0
+
+
+def _agentic_profile(args: argparse.Namespace) -> AgenticProfile:
+    """Load the agentic profile for this run and apply ``--agentic-max-steps``.
+
+    Raises :class:`agentic.profile.ProfileError` for a malformed or unsafe
+    profile (the caller maps that to exit code 2). See docs/AGENTIC_DESIGN.md
+    §E and §H.3.
+    """
+    if getattr(args, "agentic_profile", None):
+        profile = load_agentic_profile(args.agentic_profile)
+    else:
+        profile = AgenticProfile()
+    max_steps = getattr(args, "agentic_max_steps", None)
+    if max_steps is not None:
+        profile.max_steps = int(max_steps)
+    return profile
+
+
+def run_agentic_approve_action(args: argparse.Namespace) -> int:
+    """``--agentic-approve-action <action_id> <run_id>``: out-of-band approval.
+
+    No scan and no target request: records the approval for exactly one action
+    id in that run's queue (never a pattern) and exits 0, or 2 when refused.
+    """
+    action_id, run_id = args.agentic_approve_action
+    try:
+        entry = approve_action(action_id, run_id, output_dir=_output_dir())
+    except (ApprovalError, ValueError) as exc:
+        log.error("agentic approval rejected: %s", exc)
+        return 2
+    log.info("approved agentic action %s in run %s", entry.get("action_id"), run_id)
+    return 0
+
+
+def _agentic_replay_scope(args: argparse.Namespace) -> list:
+    """The CURRENT scope a replay is validated against: profile scope or --url."""
+    if getattr(args, "automation", None):
+        try:
+            profile = load_profile(args.automation, valid_modules=set(ALL_MODULES))
+        except ProfileError as exc:
+            log.error("automation profile rejected: %s", exc)
+            return []
+        return list(profile.scope)
+    url = getattr(args, "url", None)
+    return [url] if url else []
+
+
+def run_agentic_replay(args: argparse.Namespace) -> int:
+    """``--agentic-replay <run_id>``: revalidate the recorded run for replay.
+
+    Reuses the recorded planner/evaluator responses and approval decisions; no
+    provider call and no target request. The scope is revalidated against the
+    CURRENT target (``--url`` or the automation profile scope) and a mismatch
+    refuses the replay (docs/AGENTIC_DESIGN.md §E).
+    """
+    try:
+        result = _agentic_replay.replay(
+            args.agentic_replay, _agentic_replay_scope(args), output_dir=_output_dir())
+    except _agentic_replay.ReplayError as exc:
+        log.error("%s", exc)
+        return 2
+    summary = result.summary()
+    print(f"  {C_BOLD}Agentic replay{C_RESET} : run {summary['run_id']} · "
+          f"{summary['tool_calls']} tool call(s) · "
+          f"{summary['llm_exchanges']} LLM exchange(s) · "
+          f"{summary['approvals']} approval(s) · "
+          f"stop {summary['stop_reason'] or 'none'}", file=sys.stderr)
+    return 0
 
 
 def main() -> int:
@@ -800,10 +1024,29 @@ def main() -> int:
     args   = parser.parse_args()
     configure_root(verbose=args.verbose)
 
+    # Agentic opt-in guards fire at run start, before any scan or automation.
+    rc = _agentic_guard(args)
+    if rc:
+        return rc
+
+    # Out-of-band approval: one helper action, no scan and no target request.
+    if args.agentic_approve_action:
+        return run_agentic_approve_action(args)
+
     if args.insecure:
         import urllib3
         urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
         log.warning("TLS certificate verification is DISABLED (--insecure)")
+
+    # The agentic profile is validated at run start (data-only; §E, §H.3).
+    if args.agentic:
+        try:
+            args._agentic_profile = _agentic_profile(args)
+        except AgenticProfileError as exc:
+            log.error("agentic profile rejected: %s", exc)
+            return 2
+        if args.agentic_replay:
+            return run_agentic_replay(args)
 
     # Automation mode: the profile supplies the target/modules/etc.
     if args.automation:
@@ -813,13 +1056,16 @@ def main() -> int:
         parser.error("--url is required (unless --automation is used)")
 
     if args.modules.lower() == "all":
-        args.modules = list(ALL_MODULES)
+        args.modules = enabled_modules()
+        if not args.modules:
+            log.error("Every module is disabled in config.yaml")
+            return 2
     else:
         args.modules = [m.strip().lower() for m in args.modules.split(",")]
         invalid = set(args.modules) - set(ALL_MODULES)
         if invalid:
-            log.error("Unknown modules: %s. Valid: %s", invalid, ALL_MODULES)
-            return 1
+            log.error("Unknown modules: %s. Valid: %s", sorted(invalid), ALL_MODULES)
+            return 2                        # configuration error, not "findings"
 
     return run_scan(args)
 

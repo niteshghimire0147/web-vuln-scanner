@@ -17,6 +17,11 @@ _VERIFY_EMOJI = {
 }
 
 
+def _cell(value: Any) -> str:
+    """Text safe inside one Markdown table cell."""
+    return " ".join(str("" if value is None else value).split()).replace("|", "\\|")
+
+
 class MarkdownReporter:
     def render(self, data: dict[str, Any]) -> str:
         target   = data.get("target", data.get("url", "Unknown"))
@@ -123,14 +128,14 @@ class MarkdownReporter:
             lines.append(f"| **Severity** | `{sev}` |")
             lines.append(
                 f"| **Verification** | {_VERIFY_EMOJI.get(vs, '')} `{vs}`"
-                f"{' — ' + str(f.get('verification_reason')) if f.get('verification_reason') else ''} |"
+                f"{' — ' + _cell(f.get('verification_reason')) if f.get('verification_reason') else ''} |"
             )
-            lines.append(f"| **URL** | `{f.get('url', '')}` |")
+            lines.append(f"| **URL** | `{_cell(f.get('url', ''))}` |")
             lines.append(f"| **OWASP** | {f.get('owasp_id', 'N/A')} |")
             if f.get("cwe_id"):
                 lines.append(f"| **CWE** | {f.get('cwe_id')} |")
             if f.get("parameter"):
-                lines.append(f"| **Parameter** | `{f.get('parameter')}` |")
+                lines.append(f"| **Parameter** | `{_cell(f.get('parameter'))}` |")
             cvss = f.get("cvss") or {}
             if cvss:
                 lines.append(

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "web-vuln-scanner"
-version = "2.1.2"
+version = "2.1.3"
 description = "Modular, CI-ready web, API and AI/LLM security assessment framework (authorized testing only)"
 readme = "README.md"
 license = { text = "MIT" }
@@ -49,7 +49,7 @@ include = ["core*", "modules*", "reporter*", "utils*", "ingest*", "automation*"]
 # ── Tooling ────────────────────────────────────────────────────────────────
 
 [tool.pytest.ini_options]
-testpaths = ["tests"]
+testpaths = ["tests", "agentic/tests"]
 addopts = "-q"
 
 [tool.coverage.run]

@@ -135,6 +135,13 @@ class SarifReporter:
                 },
             }
 
+        # Phase 2 (Layer 2): the agentic_usage block travels as a run property
+        # when present. Omitted entirely with --agentic off, so SARIF stays
+        # byte-identical to v2.1.3 (docs/AGENTIC_DESIGN.md §E).
+        agentic_usage = data.get("agentic_usage")
+        if agentic_usage:
+            run.setdefault("properties", {})["agenticUsage"] = agentic_usage
+
         return {
             "version": _SARIF_VERSION,
             "$schema": _SCHEMA_URI,

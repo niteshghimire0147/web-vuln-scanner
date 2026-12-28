@@ -27,7 +27,7 @@ import re
 import threading
 import time
 from contextvars import ContextVar
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from typing import Callable, Optional
@@ -507,6 +507,10 @@ def guard_session(session: requests.Session, manager: "RateLimitManager",
         headers = getattr(resp, "headers", {}) or {}
         signal = detector.classify_response(status, headers)
         manager.record(host, signal)
+        if signal.kind == NONE:
+            # Without this a single bare 429 slowed every later request of the scan:
+            # nothing else resets the backoff step.
+            manager.note_success(host)
         return resp
 
     session.request = wrapped                     # type: ignore[assignment]

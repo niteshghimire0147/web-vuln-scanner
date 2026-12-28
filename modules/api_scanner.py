@@ -44,6 +44,22 @@ _GRAPHQL_JSON_MARKERS = ("must provide query string", "__schema", "graphql")
 _ACTUATOR_MARKERS = ('"_links"', '"propertysources"', '"activeprofiles"',
                      '"contexts"', '"status":"up"', '"status": "up"')
 _WSDL_ROOT = re.compile(r"<(?:\w+:)?definitions[\s>]", re.I)
+# Formats error output really has; bare words ("syntax error", "at line", "stack
+# overflow") also occur in ordinary pages.
+_VERBOSE_ERRORS = [
+    ("Python traceback", re.compile(r"Traceback \(most recent call last\)")),
+    ("Java stack trace", re.compile(
+        r"\bat (?:[\w$]+\.)+[\w$<>]+\((?:[\w$]+\.java:\d+|Native Method|Unknown Source)\)"
+        r"|Exception in thread \"|java\.lang\.\w+(?:Exception|Error)")),
+    ("Spring exception", re.compile(r"org\.springframework\.[\w.]+Exception")),
+    (".NET stack trace", re.compile(r"\bSystem\.(?:\w+\.)*\w+Exception\b")),
+    ("Django debug page", re.compile(r"django\.core\.\w+|You're seeing this error because you have")),
+    ("PHP error", re.compile(r"(?:Fatal|Parse) error(?:</b>)?:.{0,300}?\bon line (?:<b>)?\d+", re.S)),
+    ("Ruby error", re.compile(r"undefined method [`'][^'`]+' for ")),
+    ("database driver error", re.compile(
+        r"psycopg2\.\w+|sqlalchemy\.exc\.\w+|org\.hibernate\.\w+")),
+]
+_CREDENTIAL_HEADERS = ("authorization", "x-api-key", "x-auth-token", "api-key", "cookie")
 _LOGIN_PAGE = re.compile(r"""type\s*=\s*["']?password|<title>[^<]*(?:log\s*in|sign\s*in)""", re.I)
 
 
@@ -246,11 +262,17 @@ class APIScanner(ScannerBase):
         Check for API endpoints accessible without any authentication token.
         """
         self._log(f"API2: Testing broken authentication on {endpoint}")
-        # Temporarily strip auth headers from a copy request
-        no_auth_headers = {
-            k: v for k, v in self.session.headers.items()
-            if k.lower() not in ("authorization", "x-api-key", "x-auth-token")
-        }
+        # A clone keeps the proxy, TLS and rate-limit settings; a bare requests.get()
+        # would bypass --proxy and the per-host governance.
+        from core.scanner_engine import clone_session
+        anonymous = clone_session(self.session)
+        anonymous.cookies.clear()
+        anonymous.auth = None
+        has_credentials = bool(self.session.cookies) or bool(self.session.auth)
+        for name in list(anonymous.headers):
+            if name.lower() in _CREDENTIAL_HEADERS:
+                del anonymous.headers[name]
+                has_credentials = True
 
         try:
             # With auth (baseline)
@@ -258,13 +280,7 @@ class APIScanner(ScannerBase):
             time.sleep(self.delay)
 
             # Without auth headers
-            resp_noauth = requests.get(
-                endpoint,
-                headers=no_auth_headers,
-                cookies={},
-                timeout=self.timeout,
-                verify=self.session.verify,
-            )
+            resp_noauth = anonymous.get(endpoint, timeout=self.timeout)
             time.sleep(self.delay)
         except requests.RequestException:
             return
@@ -275,10 +291,15 @@ class APIScanner(ScannerBase):
                 and resp_noauth.status_code == resp_auth.status_code):
             # Check that it's returning API content, not a login page
             ct = resp_noauth.headers.get("Content-Type", "")
-            if any(t in ct for t in ("json", "xml")):
+            if (self._is_api_content(resp_noauth)
+                    and not self._soft_404_reason(resp_noauth, endpoint)):
+                # Without credentials there is nothing to compare with: the endpoint
+                # may be public on purpose, so that is only an indicator.
+                same_data = (has_credentials
+                             and _similarity(resp_auth.text, resp_noauth.text) >= 0.95)
                 self.findings.append(self._finding(
                     title="API2:2023 — API Endpoint Accessible Without Authentication",
-                    severity="HIGH",
+                    severity="HIGH" if same_data else "LOW",
                     description=(
                         f"The API endpoint '{endpoint}' returns HTTP 200 with "
                         f"structured data even when no authentication credentials "
@@ -301,6 +322,10 @@ class APIScanner(ScannerBase):
                     url=endpoint,
                 ))
                 self.attach_response_context(self.findings[-1], resp_noauth)
+                self.findings[-1]["verification_status"] = "confirmed" if same_data else "suspected"
+                self.findings[-1]["verification_reason"] = (
+                    "Same data returned with and without the scan's credentials" if same_data
+                    else "Anonymous request returned data; the endpoint may be public by design")
 
     # ── API4: Unrestricted Resource Consumption ────────────────────────────
 
@@ -362,9 +387,11 @@ class APIScanner(ScannerBase):
 
     def _test_api5_bfla(self) -> None:
         """
-        Test whether admin-only API functions are accessible via HTTP
-        method changes (e.g., GET /api/users returns 403, but DELETE
-        /api/users returns 200).
+        Test whether admin-only API functions answer a read request.
+
+        Only GET is sent. Trying DELETE, PUT, PATCH or POST on an administrative
+        path could change or remove data on a server that really is vulnerable;
+        methods the server advertises are listed in the evidence instead.
         """
         self._log("API5: Testing Broken Function Level Authorization (BFLA)")
         admin_api_paths = [
@@ -376,7 +403,7 @@ class APIScanner(ScannerBase):
         ]
         for path in admin_api_paths:
             url = urljoin(self.target.rstrip("/") + "/", path.lstrip("/"))
-            for method in ("GET", "POST", "PUT", "DELETE", "PATCH"):
+            for method in ("GET",):
                 try:
                     resp = self.session.request(method, url,
                                                 timeout=self.timeout,
@@ -405,7 +432,8 @@ class APIScanner(ScannerBase):
                             f"regular users or unauthenticated actors to "
                             f"invoke privileged operations."
                         ),
-                        evidence=f"{method} {url} → HTTP {resp.status_code}",
+                        evidence=(f"{method} {url} → HTTP {resp.status_code}"
+                                  + self._advertised_methods(url)),
                         recommendation=(
                             "Implement role-based access control (RBAC) at "
                             "the function level. Admin endpoints should "
@@ -418,6 +446,16 @@ class APIScanner(ScannerBase):
                     ))
                     self.attach_response_context(self.findings[-1], resp)
                     break
+
+    def _advertised_methods(self, url: str) -> str:
+        """Evidence suffix naming the methods an OPTIONS request reports."""
+        try:
+            allow = self.session.options(url, timeout=self.timeout,
+                                         allow_redirects=False).headers.get("Allow", "")
+            time.sleep(self.delay)
+        except requests.RequestException:
+            return ""
+        return f"; server advertises: {allow[:80]} (not tested)" if allow else ""
 
     # ── API8: Security Misconfiguration ───────────────────────────────────
 
@@ -502,13 +540,6 @@ class APIScanner(ScannerBase):
         Send a malformed request to see if the API returns verbose stack
         traces or internal error details.
         """
-        VERBOSE_SIGNATURES = [
-            "traceback", "at line", "exception in thread",
-            "java.lang", "org.springframework", "django.core",
-            "at com.", "at sun.reflect", "NullPointerException",
-            "stack overflow", "syntax error", "undefined method",
-            "psycopg2", "sqlalchemy", "hibernate",
-        ]
         try:
             # Send a clearly invalid JSON body
             resp = self.session.post(
@@ -521,20 +552,19 @@ class APIScanner(ScannerBase):
         except requests.RequestException:
             return
 
-        body_lower = resp.text.lower()
-        for sig in VERBOSE_SIGNATURES:
-            if sig.lower() in body_lower:
+        for sig, pattern in _VERBOSE_ERRORS:
+            if pattern.search(resp.text):
                 self.findings.append(self._finding(
                     title="API8:2023 — Verbose Error / Stack Trace Exposed",
                     severity="MEDIUM",
                     description=(
                         f"Sending an invalid request to '{endpoint}' caused "
                         f"the API to return a verbose error message containing "
-                        f"the signature '{sig}'. Stack traces and framework "
+                        f"a {sig}. Stack traces and framework "
                         f"details aid attackers in fingerprinting the tech "
                         f"stack and identifying exploitable components."
                     ),
-                    evidence=f"Signature '{sig}' found in {resp.status_code} response",
+                    evidence=f"{sig} found in {resp.status_code} response",
                     recommendation=(
                         "Configure your framework to return generic error "
                         "messages to clients. Log detailed errors server-side "

@@ -7,7 +7,7 @@ from typing import List
 from urllib.parse import urlparse, parse_qs
 
 import requests
-from .scanner_base import ScannerBase
+from .scanner_base import ScannerBase, fill_form, injectable_inputs
 
 
 # Unique marker embedded in payloads — if it appears in the response, XSS is likely
@@ -139,12 +139,12 @@ class XSSScanner(ScannerBase):
 
     def _test_form(self, form: dict, payload: str):
         """Test a single form with one XSS payload."""
-        inputs = [i for i in form.get("inputs", []) if i.get("name") and
-                  i.get("type", "text") not in ("hidden", "submit", "button", "checkbox", "radio")]
+        inputs = injectable_inputs(form.get("inputs", []))
         if not inputs:
             return None
 
-        data = {inp["name"]: payload for inp in inputs}
+        # Hidden fields, buttons and checkboxes are sent with their own value.
+        data = fill_form(form.get("inputs", []), payload)
         method = form.get("method", "get").upper()
 
         try:
@@ -152,6 +152,7 @@ class XSSScanner(ScannerBase):
                 resp = self.session.post(form["action"], data=data, timeout=self.timeout)
             else:
                 resp = self.session.get(form["action"], params=data, timeout=self.timeout)
+            self._pause()
         except requests.RequestException:
             return None
 
@@ -201,6 +202,7 @@ class XSSScanner(ScannerBase):
                 params=test_params,
                 timeout=self.timeout,
             )
+            self._pause()
         except requests.RequestException:
             return None
 

@@ -104,10 +104,12 @@ class HeaderAuditor(ScannerBase):
 
         try:
             resp = self.session.get(self.target, timeout=self.timeout)
+            self._pause()
         except requests.RequestException:
             return self.findings
 
-        headers = {k.title(): v for k, v in resp.headers.items()}
+        # Header names are case-insensitive; str.title() mangled 'X-AspNet-Version'.
+        headers = requests.structures.CaseInsensitiveDict(resp.headers)
         is_https = urlparse(self.target).scheme.lower() == "https"
 
         # Check for missing protective headers

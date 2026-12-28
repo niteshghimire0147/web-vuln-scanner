@@ -13,7 +13,7 @@ Tests for:
 import re
 import time
 from typing import List
-from urllib.parse import urlparse
+from urllib.parse import unquote_plus, urlparse
 
 import requests
 from .scanner_base import ScannerBase
@@ -149,16 +149,14 @@ class CryptographicFailuresScanner(ScannerBase):
         for pattern, label in self.SECRET_PATTERNS:
             match = re.search(pattern, resp.text)
             if match:
-                # Redact the actual value in evidence
-                evidence_snippet = resp.text[
-                    max(0, match.start() - 20): match.end() + 20
-                ]
-                # Mask the captured credential group
-                evidence_safe = re.sub(
-                    pattern,
-                    lambda m: m.group(0)[:10] + "****REDACTED****",
-                    evidence_snippet,
-                )
+                # Evidence shows where the match is and never any part of the value.
+                # For key material nothing after the header line is kept.
+                before = resp.text[max(0, match.start() - 20): match.start()]
+                if label == "Private Key Material":
+                    evidence_safe = f"{before}{match.group(0)}-----<redacted>"
+                else:
+                    name = resp.text[match.start(): match.start(match.lastindex)]
+                    evidence_safe = f"{before}{name}<redacted>"
                 self.findings.append(self._finding(
                     title=f"Potential {label} Exposed in HTTP Response",
                     severity="CRITICAL",
@@ -179,6 +177,14 @@ class CryptographicFailuresScanner(ScannerBase):
                     owasp_id="A02:2021",
                     cwe_id="CWE-312",
                 ))
+                # A pattern match is not proof that the value is a live secret
+                # (form hints and placeholders match too).
+                self.findings[-1]["verification_status"] = (
+                    "confirmed" if label == "Private Key Material" else "suspected")
+                self.findings[-1]["verification_reason"] = (
+                    "Private key header observed in response"
+                    if label == "Private Key Material" else
+                    "Credential-shaped text in the response; value not validated")
 
     # ── Cookie Flags ──────────────────────────────────────────────────────
 
@@ -308,15 +314,26 @@ class CryptographicFailuresScanner(ScannerBase):
 
     # ── Sensitive Data in URLs ────────────────────────────────────────────
 
+    def _redact_query(self, url: str) -> str:
+        """*url* with the value of every sensitive parameter removed."""
+        parsed = urlparse(url)
+        parts = []
+        for part in parsed.query.split("&"):
+            name, sep, _ = part.partition("=")
+            sensitive = unquote_plus(name).lower() in self.SENSITIVE_PARAM_NAMES
+            parts.append(f"{name}=REDACTED" if sep and sensitive else part)
+        return parsed._replace(query="&".join(parts)).geturl()
+
     def _check_sensitive_in_url(self, url: str) -> None:
         """Flag URLs that contain sensitive parameter names."""
         parsed = urlparse(url)
         if not parsed.query:
             return
 
-        for param in parsed.query.lower().split("&"):
-            name = param.split("=")[0]
+        for part in parsed.query.split("&"):
+            name = unquote_plus(part.partition("=")[0]).lower()
             if name in self.SENSITIVE_PARAM_NAMES:
+                safe_url = self._redact_query(url)      # the report must not leak it again
                 self.findings.append(self._finding(
                     title=f"Sensitive Parameter '{name}' Transmitted in URL",
                     severity="HIGH",
@@ -326,7 +343,7 @@ class CryptographicFailuresScanner(ScannerBase):
                         f"servers, proxies, browsers, and CDNs, and appear in "
                         f"Referer headers sent to third parties."
                     ),
-                    evidence=f"URL: {url[:200]}",
+                    evidence=f"URL: {safe_url[:200]}",
                     recommendation=(
                         "Transmit sensitive parameters in the POST body over "
                         "HTTPS, never in the URL. For session tokens, use "
@@ -334,7 +351,7 @@ class CryptographicFailuresScanner(ScannerBase):
                     ),
                     owasp_id="A02:2021",
                     cwe_id="CWE-598",
-                    url=url,
+                    url=safe_url,
                     parameter=name,
                 ))
                 break  # One finding per URL

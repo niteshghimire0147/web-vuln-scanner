@@ -13,7 +13,7 @@ is measured with an injectable clock at the call site, so unit tests are determi
 from __future__ import annotations
 
 import threading
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 
 
 @dataclass

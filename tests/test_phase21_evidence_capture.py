@@ -71,6 +71,7 @@ def test_api_cors_finding_captures_response_context():
 
 @rmock.activate
 def test_bac_finding_captures_response_context():
+    rmock.add(rmock.GET, f"{T}/view", body="ordinary page", status=200)      # baseline
     rmock.add(rmock.GET, f"{T}/view", body="root:x:0:0:root:/root:/bin/bash", status=200)
     s = BrokenAccessControlScanner(session=requests.Session(), target_url=T)
     s._check_path_traversal_param(f"{T}/view?file=a", "file")
@@ -96,7 +97,8 @@ def test_auth_finding_captures_response_context():
 
 @rmock.activate
 def test_capture_does_not_classify_finding():
-    rmock.add(rmock.GET, f"{T}/view", body="root:x:0:0", status=200)
+    rmock.add(rmock.GET, f"{T}/view", body="ordinary page", status=200)      # baseline
+    rmock.add(rmock.GET, f"{T}/view", body="root:x:0:0:root:/root:/bin/bash", status=200)
     s = BrokenAccessControlScanner(session=requests.Session(), target_url=T)
     s._check_path_traversal_param(f"{T}/view?file=a", "file")
     f = s.findings[0]
@@ -110,7 +112,8 @@ def test_capture_does_not_classify_finding():
 
 @rmock.activate
 def test_captured_internal_body_is_stripped():
-    rmock.add(rmock.GET, f"{T}/view", body="root:x:0:0 SENSITIVE", status=200)
+    rmock.add(rmock.GET, f"{T}/view", body="ordinary page", status=200)      # baseline
+    rmock.add(rmock.GET, f"{T}/view", body="root:x:0:0:root:/root:/bin/bash SENSITIVE", status=200)
     s = BrokenAccessControlScanner(session=requests.Session(), target_url=T)
     s._check_path_traversal_param(f"{T}/view?file=a", "file")
     strip_internal_fields(s.findings)

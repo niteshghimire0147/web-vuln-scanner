@@ -21,10 +21,13 @@ _MAX_PAGES = 10000
 _MAX_DELAY = 60.0
 
 # Keys that would imply code/command/callback execution — forbidden anywhere.
+# Pre-approval keys ("approved_actions", ...) are forbidden too: approval is
+# never configured (docs/AGENTIC_DESIGN.md §A, §H.2).
 _FORBIDDEN_KEYS = {
     "on_complete", "on_finish", "hook", "hooks", "command", "commands", "cmd",
     "exec", "execute", "run", "script", "shell", "webhook", "callback",
     "post_to", "notify_url",
+    "approved_actions", "approve", "approvals", "auto_approve",
 }
 
 
@@ -43,6 +46,7 @@ class AutomationProfile:
     max_pages: int = 50
     fail_on: str = "high"
     formats: list = field(default_factory=lambda: ["html"])
+    agentic: dict = field(default_factory=dict)   # validated agentic: block (§H.3)
 
     def scan_args(self) -> dict:
         """CLI-equivalent settings for the scan pipeline."""
@@ -157,9 +161,33 @@ def parse_profile(data: dict, valid_modules=None) -> AutomationProfile:
     if bad_fmt:
         raise ProfileError(f"unsupported report format(s): {', '.join(map(str, bad_fmt))}")
 
+    agentic_block = _parse_agentic_block(prof.get("agentic", {}))
+
     return AutomationProfile(name=name.strip(), target=target, scope=list(scope),
                              modules=list(modules), threads=threads, delay=delay,
-                             max_pages=max_pages, fail_on=fail_on, formats=list(formats))
+                             max_pages=max_pages, fail_on=fail_on, formats=list(formats),
+                             agentic=agentic_block)
+
+
+def _parse_agentic_block(block: object) -> dict:
+    """Validate the optional ``agentic:`` block (docs/AGENTIC_DESIGN.md §H.3).
+
+    Data-only, same rules as a standalone agentic profile: unknown keys,
+    execution-shaped keys, pre-approval keys and scope expansion raise
+    :class:`ProfileError` (exit 2).
+    """
+    if not block:
+        return {}
+    if not isinstance(block, dict):
+        raise ProfileError("profile.agentic must be a mapping")
+    from agentic.profile import ProfileError as AgenticProfileError
+    from agentic.profile import parse_agentic_profile
+
+    try:
+        parse_agentic_profile(block)
+    except AgenticProfileError as exc:
+        raise ProfileError(f"profile.agentic: {exc}") from exc
+    return dict(block)
 
 
 def load_profile(path: str, valid_modules=None) -> AutomationProfile:

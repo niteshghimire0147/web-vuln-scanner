@@ -7,6 +7,70 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 _Nothing yet._
 
+## [2.1.3] - 2026-12-26
+
+Correctness and safety release from a line-by-line review of v2.1.2. No new modules or flags.
+Precision and recall have not been re-measured on DVWA or a production site.
+
+### Security (what the scanner does to a target)
+- **No state-changing requests to admin paths.** The API5 check sent real `POST`, `PUT`, `DELETE`
+  and `PATCH` requests to paths such as `/api/users/delete`. It now sends `GET` only and lists the
+  methods the server advertises. Verb-tampering checks use safe override values only.
+- **Scope.** Forms that post to another origin, logout forms, and pages reached through an
+  off-origin redirect are no longer collected or tested.
+- **Cookies** given with `--cookie` are bound to the target host. They had no domain, so a redirect
+  to another host carried the operator's session with it.
+- **The anonymous API2 request** now goes through `--proxy`, the TLS settings and the rate-limit
+  guard, which it bypassed.
+- **Secrets.** Evidence for a secret found in a page no longer holds any part of the value, and
+  sensitive URL parameters are written as `REDACTED`, in the finding URL too.
+
+### Fixed
+- **Forms (SQLi, XSS):** hidden fields, submit buttons and checkboxes keep their values. SQLi put
+  the payload in every field, including the anti-CSRF token, so protected forms were never tested.
+- **SQLi:** time-based checks run in a default scan. They compare with a baseline, must repeat, and
+  need a fast control request; hits are HIGH and `suspected`. Generic error words are gone. 12
+  payloads are tried per target instead of 5 or 6.
+- **Path traversal:** evidence is file content that the normal page lacks. The words `localhost`,
+  `HTTP_HOST` and `DOCUMENT_ROOT` used to count, which made DVWA's `/instructions.php` a false
+  CRITICAL finding at every level. Pre-encoded payloads are no longer encoded twice.
+- **IDOR:** tries neighbouring IDs and ignores parameters without effect and "not found" pages.
+- **Verb tampering** was never called; it now runs on paths that answer 403 or 405.
+- **SSRF:** a probe URL echoed by the page is not evidence, signatures are compared with a baseline,
+  and a connection-error message is MEDIUM ("Potential"). The matching attack-chain rule no longer
+  accepts the echoed metadata host name.
+- **Authentication:** default credentials go through the real login form (field names, hidden
+  values, action) in a fresh session. CRITICAL needs a log-out control that a failed login lacks.
+  Common HMAC secrets are tested offline against JWTs already seen. Session-token entropy, listed
+  but never implemented, is checked. An HS256 token alone is INFORMATIONAL.
+- **API:** the unauthenticated-endpoint finding is HIGH only when the same data comes back without
+  credentials, otherwise LOW and `suspected`. Verbose-error patterns match real stack traces.
+- **AI:** model-theft, supply-chain and plugin checks need model configuration keys, model files or
+  tool definitions, not any large 200 response. Model files are not downloaded. The model-DoS time
+  covers one request.
+- **Headers:** `X-AspNet-Version` and `X-AspNetMvc-Version` were never matched (header case).
+- **Info disclosure:** lower-case doctypes are recognised; `/server-status`, `/server-info` and
+  `/console` are validated by content.
+- **Crawler:** links resolve against the redirected URL; `exit` matches only a whole path segment.
+- **Rate limits:** backoff resets after a normal response. One 429 used to slow the whole scan.
+- **`--delay`** is honoured by the header, info, SQLi and XSS modules.
+- **CLI:** verbose module output goes to stderr. An unknown module exits with 2. `config.yaml`
+  supplies the defaults for `scan.*` and the module switches, as its header always said.
+- **Reports:** `|` and line breaks no longer break Markdown tables; the ledger records the real
+  start time.
+
+### Removed
+- The unused legacy engine: `core/auth.py`, `crawler.py`, `report.py`, `utils.py`, `target.py`,
+  `endpoint_manager.py` and the `ScannerEngine` class. The CLI never called them.
+- Unused `config.yaml` keys: `output.*`, `user_agent`, `false_positive.error_keywords`.
+
+### Changed
+- `scan.threads` in `config.yaml` is 4 (it said 10, but the value was never read).
+
+### Tests
+- `tests/test_v213_regressions.py`, including an end-to-end scan of a local server. Six tests that
+  encoded the old behaviour were updated or removed. Suite: 526 passed, 1 skipped.
+
 ## [2.1.2] - 2026-12-21
 
 Precision release. A scan of the author's own production site (a Laravel shop behind

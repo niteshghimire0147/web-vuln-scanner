@@ -59,6 +59,9 @@ _CONTENT_VALIDATORS = {
     "/phpinfo.php":       re.compile(r"PHP Version", re.IGNORECASE),
     "/wp-config.php":     re.compile(r"DB_NAME|DB_PASSWORD", re.IGNORECASE),
     "/settings.py":       re.compile(r"SECRET_KEY|DATABASES", re.IGNORECASE),
+    "/server-status":     re.compile(r"Apache Server Status", re.IGNORECASE),
+    "/server-info":       re.compile(r"Apache Server Information", re.IGNORECASE),
+    "/console":           re.compile(r"Werkzeug|Interactive Console|H2 Console", re.IGNORECASE),
     "/actuator/env":      re.compile(r'"activeProfiles"|"propertySources"', re.IGNORECASE),
 }
 
@@ -117,6 +120,7 @@ class InfoDisclosureScanner(ScannerBase):
             url = self.target + path
             try:
                 resp = self.session.get(url, timeout=self.timeout, allow_redirects=False)
+                self._pause()
 
                 if resp.status_code == 200:
                     body = resp.text
@@ -195,6 +199,7 @@ class InfoDisclosureScanner(ScannerBase):
         probe_url = f"{self.target}/this-path-does-not-exist-8f3a2b1c"
         try:
             resp = self.session.get(probe_url, timeout=self.timeout, allow_redirects=True)
+            self._pause()
             return _body_hash(resp.text), len(resp.text)
         except requests.RequestException:
             return "", 0
@@ -217,6 +222,7 @@ class InfoDisclosureScanner(ScannerBase):
             try:
                 status = self.session.get(url, timeout=self.timeout,
                                           allow_redirects=False).status_code
+                self._pause()
             except requests.RequestException:
                 status = None
             cache[key] = (url, status)
@@ -231,6 +237,7 @@ class InfoDisclosureScanner(ScannerBase):
         url = self.target + "/robots.txt"
         try:
             resp = self.session.get(url, timeout=self.timeout, allow_redirects=False)
+            self._pause()
         except requests.RequestException:
             return
         if resp.status_code != 200 or "html" in resp.headers.get("Content-Type", "").lower():
@@ -290,8 +297,8 @@ class InfoDisclosureScanner(ScannerBase):
 
         # Generic fallback: reject if the body looks like an HTML page
         # (catches SPA redirects to index.html for paths without a validator)
-        body_lower = body.lstrip()
-        if body_lower.startswith("<!DOCTYPE") or body_lower.startswith("<html"):
+        body_lower = body.lstrip().lower()
+        if body_lower.startswith("<!doctype") or body_lower.startswith("<html"):
             # Allow phpinfo (is HTML but validated above), reject everything else
             return False
 
@@ -307,6 +314,7 @@ class InfoDisclosureScanner(ScannerBase):
         for url in test_urls:
             try:
                 resp = self.session.get(url, timeout=self.timeout)
+                self._pause()
                 for pattern, desc, severity in _ERROR_SIGNATURES:
                     match = pattern.search(resp.text)
                     if match:
