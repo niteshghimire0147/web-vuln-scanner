@@ -17,9 +17,11 @@ Techniques:
 from __future__ import annotations
 
 import difflib
+import html
 import re
 from dataclasses import dataclass
 from typing import List, Optional
+from urllib.parse import quote, quote_plus
 
 # ── SQL error fingerprints (must be present in response to confirm SQLi) ─────
 
@@ -52,6 +54,21 @@ _XSS_SAFE_ENCODINGS = [
     "\\u003cscript",
     "%3Cscript",
 ]
+
+
+def _encoded_variants(payload: str) -> list:
+    """Common escaped renderings of *payload* (entity, URL, JSON-unicode)."""
+    variants = {
+        html.escape(payload, quote=True),
+        html.escape(payload, quote=False),
+        quote(payload, safe=""),
+        quote_plus(payload, safe=""),
+        payload.replace("<", "\\u003c").replace(">", "\\u003e"),
+        payload.replace("<", "&#x3C;").replace(">", "&#x3E;"),
+        payload.replace("<", "&#60;").replace(">", "&#62;"),
+    }
+    variants.discard(payload)
+    return sorted(variants)
 
 
 @dataclass
@@ -174,24 +191,24 @@ class FalsePositiveFilter:
         Evaluate whether an XSS candidate response is a genuine finding.
 
         Rules:
-        1. Payload must appear unencoded in response (not HTML-escaped).
+        1. The exact payload must appear unencoded in the response. Unrelated
+           ``<script>`` tags elsewhere on the page prove nothing.
         2. Response similarity to baseline must be below reflection_threshold
            (too similar = payload had no effect on the page).
-        3. Encoded versions of the payload (HTML entities, percent-encoding)
-           indicate the application is properly escaping — not vulnerable.
+        3. If the payload only appears encoded (HTML entities, percent- or
+           unicode-escaping), the application is escaping — not vulnerable.
+           Encoded text elsewhere on the page does not veto a verbatim hit.
         """
-        # Rule 1: Check if payload appears encoded (safe encoding = not vulnerable)
-        script_marker = "<script" if "<script" in payload.lower() else payload[:20]
-        for safe_form in _XSS_SAFE_ENCODINGS:
-            if safe_form.lower() in response_body.lower():
-                return FilterDecision(
-                    keep=False,
-                    reason=f"Payload appears HTML-encoded in response ({safe_form[:20]}) — application escaping correctly",
-                    confidence=0.95,
-                )
+        body = response_body or ""
+        if not payload:
+            return FilterDecision(
+                keep=False,
+                reason="No payload recorded — reflection cannot be verified",
+                confidence=0.5,
+            )
 
-        # Check if payload appears verbatim (unencoded) — this IS the vulnerability
-        if script_marker.lower() in response_body.lower():
+        # Rule 1: the payload itself, verbatim (unencoded) — this IS the vulnerability
+        if payload.lower() in body.lower():
             # Rule 2: Baseline similarity check
             if baseline_body is not None:
                 similarity = self._similarity(baseline_body, response_body)
@@ -211,6 +228,29 @@ class FalsePositiveFilter:
                 reason=f"Payload '{payload[:40]}' reflected unencoded in response",
                 confidence=0.9,
             )
+
+        # Rule 3: reflected, but only in an encoded form
+        lowered = body.lower()
+        for encoded in _encoded_variants(payload):
+            if encoded.lower() in lowered:
+                return FilterDecision(
+                    keep=False,
+                    reason=(
+                        f"Payload reflected only in encoded form ({encoded[:30]}) — "
+                        f"application escaping correctly"
+                    ),
+                    confidence=0.95,
+                )
+        for safe_form in _XSS_SAFE_ENCODINGS:
+            if safe_form.lower() in lowered:
+                return FilterDecision(
+                    keep=False,
+                    reason=(
+                        f"Payload not reflected verbatim; only encoded markup "
+                        f"({safe_form[:20]}) present — application escaping correctly"
+                    ),
+                    confidence=0.9,
+                )
 
         # Payload not reflected at all
         return FilterDecision(
@@ -257,12 +297,27 @@ class FalsePositiveFilter:
         self,
         findings: List[dict],
         responses: Optional[dict] = None,
+        *,
+        use_response_context: bool = True,
     ) -> tuple[List[dict], List[dict]]:
         """
         Filter a list of finding dicts, returning (confirmed, filtered_out).
 
-        If *responses* is provided it should map finding["url"] → response body.
-        Without responses, findings that already carry false_positive=True are removed.
+        Two modes:
+
+        * **Legacy** — if *responses* (a map of finding["url"] → response body)
+          is supplied, SQLi/XSS findings that fail validation are dropped into
+          *filtered_out* with ``false_positive=True``. Behaviour unchanged for
+          backward compatibility.
+
+        * **Response-context** (default, *responses* is None and
+          ``use_response_context`` is True) — findings carry their own response
+          context (attached by the scanner modules via
+          ``ScannerBase.attach_response_context``). SQLi/XSS findings are
+          *labelled* with a ``verification_status`` and never silently dropped;
+          unverifiable candidates are downgraded to ``suspected``. Pass
+          ``use_response_context=False`` to restore the old inert behaviour
+          (only pre-marked false positives are removed).
         """
         confirmed: List[dict] = []
         filtered_out: List[dict] = []
@@ -297,10 +352,60 @@ class FalsePositiveFilter:
                         finding["fp_reason"] = decision.reason
                         filtered_out.append(finding)
                         continue
+            elif use_response_context:
+                self._verify_from_context(finding)
 
             confirmed.append(finding)
 
         return confirmed, filtered_out
+
+    def _verify_from_context(self, finding: dict) -> None:
+        """
+        Set ``verification_status`` / ``verification_reason`` on a finding from
+        the response context attached by its scanner module. Only SQLi and XSS
+        have body-based validators here; other classes are labelled by their own
+        modules in a later phase. This never drops a finding — unverifiable
+        SQLi/XSS candidates are downgraded to ``suspected`` with a reason.
+        """
+        body = finding.get("_response_body_full")
+        if body is None:
+            body = finding.get("response_body_excerpt")
+        if body is None:
+            return  # no evidence captured → leave the finding unchanged
+
+        vuln_type = (finding.get("type") or finding.get("title") or "").lower()
+        payload = finding.get("payload_sent") or finding.get("payload") or ""
+        status = finding.get("response_status")
+
+        if "sqli" in vuln_type or "sql injection" in vuln_type:
+            decision = self.evaluate_sqli(payload=payload, response_body=body)
+            if decision.keep:
+                finding["verification_status"] = "confirmed"
+                finding["verification_reason"] = decision.reason
+            else:
+                reason = decision.reason or "No SQL error signature in response"
+                if status == 500:
+                    reason = f"HTTP 500 without a DB error signature - {reason}"
+                finding["verification_status"] = "suspected"
+                finding["verification_reason"] = reason
+        elif "xss" in vuln_type:
+            # The scanner records the text around the verbatim reflection from
+            # the *whole* response; the stored body may be truncated, so the
+            # excerpt is checked first.
+            decision = None
+            excerpt = finding.get("reflection_excerpt")
+            if excerpt:
+                decision = self.evaluate_xss(payload=payload, response_body=excerpt)
+            if decision is None or not decision.keep:
+                decision = self.evaluate_xss(payload=payload, response_body=body)
+            if decision.keep:
+                finding["verification_status"] = "confirmed"
+                finding["verification_reason"] = decision.reason
+            else:
+                finding["verification_status"] = "suspected"
+                finding["verification_reason"] = (
+                    decision.reason or "Payload not confirmed unencoded in response"
+                )
 
     # ── Helpers ───────────────────────────────────────────────────────────────
 

@@ -110,6 +110,25 @@ _TECHNIQUES: dict[str, Technique] = {
         detection="Alert on ../ patterns in URL parameters; canonicalize paths before file open calls.",
     ),
 
+    "ssrf": Technique(
+        id="T1190", name="Exploit Public-Facing Application", tactic="Initial Access",
+        url="https://attack.mitre.org/techniques/T1190/",
+        description="SSRF makes the server issue requests to internal or cloud-metadata resources.",
+        detection="Egress filtering from app servers; alert on requests to 169.254.169.254 and loopback; enforce IMDSv2.",
+    ),
+    "cleartext_transport": Technique(
+        id="T1040", name="Network Sniffing", tactic="Credential Access",
+        url="https://attack.mitre.org/techniques/T1040/",
+        description="Credentials or session tokens sent over unencrypted HTTP can be captured in transit.",
+        detection="Enforce HTTPS redirects and HSTS; set Secure flag on cookies; alert on plaintext auth endpoints.",
+    ),
+    "prompt_injection": Technique(
+        id="AML.T0051", name="LLM Prompt Injection", tactic="Initial Access (MITRE ATLAS)",
+        url="https://atlas.mitre.org/techniques/AML.T0051",
+        description="Crafted input overrides an LLM's instructions (MITRE ATLAS, the ATT&CK companion for AI systems).",
+        detection="Log and review prompts/outputs; separate system and user content; output filtering.",
+    ),
+
     # ── API Security ─────────────────────────────────────────────────────────
 
     "bola_idor": Technique(
@@ -238,6 +257,70 @@ def get_dict(key: str) -> dict:
     """Return a serialisable dict for a given category key, or {}."""
     t = _TECHNIQUES.get(key)
     return t.to_dict() if t else {}
+
+
+# CWE → technique key. Checked before title keywords.
+_CWE_TO_KEY: dict[str, str] = {
+    "CWE-89":  "sql_injection",
+    "CWE-79":  "xss",
+    "CWE-918": "ssrf",
+    "CWE-22":  "path_traversal",
+    "CWE-639": "bola_idor",
+    "CWE-284": "bola_idor",
+    "CWE-285": "bola_idor",
+    "CWE-862": "bola_idor",
+    "CWE-863": "bola_idor",
+    "CWE-347": "jwt_none_alg",
+    "CWE-307": "brute_force_login",
+    "CWE-798": "brute_force_login",
+    "CWE-1391": "brute_force_login",
+    "CWE-770": "rate_limit_bypass",
+    "CWE-799": "rate_limit_bypass",
+    "CWE-319": "cleartext_transport",
+    "CWE-523": "cleartext_transport",
+    "CWE-1427": "prompt_injection",
+    "CWE-200": "info_disclosure",
+    "CWE-209": "info_disclosure",
+    "CWE-538": "info_disclosure",
+    "CWE-548": "info_disclosure",
+}
+
+# Title keyword → technique key, ordered most-specific first.
+_KEYWORD_TO_KEY: list[tuple[tuple[str, ...], str]] = [
+    (("sql injection", "sqli"),                               "sql_injection"),
+    (("xss", "cross-site scripting"),                         "xss"),
+    (("ssrf", "server-side request"),                         "ssrf"),
+    (("path traversal", "directory traversal"),               "path_traversal"),
+    (("idor", "bola", "object level", "access control",
+      "forced brows", "verb tamper"),                         "bola_idor"),
+    (("jwt",),                                                "jwt_none_alg"),
+    (("rate limit", "rate-limit"),                            "rate_limit_bypass"),
+    (("default credential", "brute", "lockout"),              "brute_force_login"),
+    (("prompt injection", "jailbreak", "llm"),                "prompt_injection"),
+    (("http transmission", "cleartext", "plaintext", "hsts",
+      "unencrypted"),                                         "cleartext_transport"),
+    (("header", "disclosure", "exposed", "version",
+      "stack trace", "directory listing"),                    "info_disclosure"),
+]
+
+
+def classify(finding: dict) -> Optional[str]:
+    """
+    Return the technique key that best matches a finding, or None.
+
+    Uses the CWE first, then ordered title keywords. Returns None rather
+    than guessing when nothing matches, so reports never show a wrong mapping.
+    """
+    cwe = str(finding.get("cwe_id", "")).strip().upper()
+    if cwe in _CWE_TO_KEY:
+        return _CWE_TO_KEY[cwe]
+    text = " ".join(
+        str(finding.get(k, "")) for k in ("title", "type")
+    ).lower()
+    for keywords, key in _KEYWORD_TO_KEY:
+        if any(kw in text for kw in keywords):
+            return key
+    return None
 
 
 def list_all() -> List[Technique]:

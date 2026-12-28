@@ -3,8 +3,20 @@ header_auditor.py — Security header checker (OWASP A05:2021 Security Misconfig
 
 Checks for missing security headers and headers that leak server information.
 """
+import re
+from urllib.parse import urlparse
+
 import requests
 from .scanner_base import ScannerBase
+
+# Title shared with cryptographic_failures so the collector merges the two
+# reports of the same missing header into one finding.
+HSTS_MISSING_TITLE = "Missing Security Header: Strict-Transport-Security"
+
+# A banner is only worth reporting when it carries a version number
+# ("Apache/2.4.51", "PHP/8.1.2"); a bare product or CDN name such as
+# "cloudflare" or "nginx" gives an attacker nothing to look up.
+_VERSION_IN_BANNER = re.compile(r"\d+(?:\.\d+)+|/\s*\d")
 
 
 class HeaderAuditor(ScannerBase):
@@ -24,7 +36,11 @@ class HeaderAuditor(ScannerBase):
             "recommendation": (
                 "Add: Strict-Transport-Security: max-age=31536000; includeSubDomains; preload"
             ),
-            "severity": "HIGH",
+            # Browsers ignore HSTS on plain HTTP (RFC 6797 §8.1), so this is
+            # only checked on HTTPS targets; cleartext HTTP itself is reported
+            # by the cryptographic-failures module.
+            "severity": "MEDIUM",
+            "https_only": True,
         },
         "X-Content-Type-Options": {
             "owasp": "A05:2021",
@@ -66,6 +82,7 @@ class HeaderAuditor(ScannerBase):
         "Server": {
             "description": "Reveals web server software and version",
             "severity": "LOW",
+            "version_only": True,
         },
         "X-Powered-By": {
             "description": "Reveals server-side framework or language",
@@ -87,17 +104,23 @@ class HeaderAuditor(ScannerBase):
 
         try:
             resp = self.session.get(self.target, timeout=self.timeout)
+            self._pause()
         except requests.RequestException:
             return self.findings
 
-        headers = {k.title(): v for k, v in resp.headers.items()}
+        # Header names are case-insensitive; str.title() mangled 'X-AspNet-Version'.
+        headers = requests.structures.CaseInsensitiveDict(resp.headers)
+        is_https = urlparse(self.target).scheme.lower() == "https"
 
         # Check for missing protective headers
         for header_name, meta in self.REQUIRED_HEADERS.items():
+            if meta.get("https_only") and not is_https:
+                continue
             if header_name not in headers:
                 self._log(f"Missing: {header_name}")
                 self.findings.append(self._finding(
-                    title=f"Missing Security Header: {header_name}",
+                    title=(HSTS_MISSING_TITLE if header_name == "Strict-Transport-Security"
+                           else f"Missing Security Header: {header_name}"),
                     severity=meta["severity"],
                     description=(
                         f"The response does not include the '{header_name}' header. "
@@ -114,6 +137,9 @@ class HeaderAuditor(ScannerBase):
         for header_name, meta in self.DANGEROUS_HEADERS.items():
             if header_name in headers:
                 value = headers[header_name]
+                if meta.get("version_only") and not _VERSION_IN_BANNER.search(value):
+                    self._log(f"Not reported (no version): {header_name}: {value}")
+                    continue
                 self._log(f"Leaking: {header_name}: {value}")
                 self.findings.append(self._finding(
                     title=f"Information Disclosure via '{header_name}' Header",

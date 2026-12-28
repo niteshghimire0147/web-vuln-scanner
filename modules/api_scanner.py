@@ -13,12 +13,97 @@ Covers:
     API9:2023  Improper Inventory Management (exposed docs, shadow APIs)
     API10:2023 Unsafe Consumption of APIs (unvalidated 3rd-party data)
 """
+import difflib
+import json
+import re
+import secrets
 import time
-from typing import List
-from urllib.parse import urljoin
+from typing import List, Optional
+from urllib.parse import urljoin, urlsplit
 
 import requests
 from .scanner_base import ScannerBase
+
+
+# Messages that mark a "200 OK" body as really being a not-found response.
+_NOT_FOUND_TEXT = re.compile(
+    r"not[\s_-]*found|invalid[\s_-]*route|no[\s_-]*route|route[\s_-]*not|"
+    r"does[\s_-]*not[\s_-]*exist|unknown[\s_-]*(?:endpoint|route|path)|"
+    r"no[\s_-]*such|page[\s_-]*not",
+    re.I,
+)
+_STATUS_KEYS = ("status", "code", "status_code", "statusCode", "httpStatus", "error_code")
+
+# Specific documentation fingerprints. Generic words such as "schema" or
+# "authorize" are NOT used: they appear on ordinary pages (schema.org markup,
+# OAuth buttons) and caused false "API docs exposed" findings.
+_OPENAPI_SPEC = re.compile(r"""["']?(?:swagger|openapi)["']?\s*:\s*["']?\d""", re.I)
+_DOC_UI_MARKERS = ("swagger-ui", "redoc", "graphiql", "graphql-playground",
+                   "graphql playground", "altair graphql")
+_GRAPHQL_JSON_MARKERS = ("must provide query string", "__schema", "graphql")
+_ACTUATOR_MARKERS = ('"_links"', '"propertysources"', '"activeprofiles"',
+                     '"contexts"', '"status":"up"', '"status": "up"')
+_WSDL_ROOT = re.compile(r"<(?:\w+:)?definitions[\s>]", re.I)
+# Formats error output really has; bare words ("syntax error", "at line", "stack
+# overflow") also occur in ordinary pages.
+_VERBOSE_ERRORS = [
+    ("Python traceback", re.compile(r"Traceback \(most recent call last\)")),
+    ("Java stack trace", re.compile(
+        r"\bat (?:[\w$]+\.)+[\w$<>]+\((?:[\w$]+\.java:\d+|Native Method|Unknown Source)\)"
+        r"|Exception in thread \"|java\.lang\.\w+(?:Exception|Error)")),
+    ("Spring exception", re.compile(r"org\.springframework\.[\w.]+Exception")),
+    (".NET stack trace", re.compile(r"\bSystem\.(?:\w+\.)*\w+Exception\b")),
+    ("Django debug page", re.compile(r"django\.core\.\w+|You're seeing this error because you have")),
+    ("PHP error", re.compile(r"(?:Fatal|Parse) error(?:</b>)?:.{0,300}?\bon line (?:<b>)?\d+", re.S)),
+    ("Ruby error", re.compile(r"undefined method [`'][^'`]+' for ")),
+    ("database driver error", re.compile(
+        r"psycopg2\.\w+|sqlalchemy\.exc\.\w+|org\.hibernate\.\w+")),
+]
+_CREDENTIAL_HEADERS = ("authorization", "x-api-key", "x-auth-token", "api-key", "cookie")
+_LOGIN_PAGE = re.compile(r"""type\s*=\s*["']?password|<title>[^<]*(?:log\s*in|sign\s*in)""", re.I)
+
+
+def _similarity(a: str, b: str) -> float:
+    """Similarity of two bodies, sampling head/middle/tail of long pages."""
+    if a == b:
+        return 1.0
+    if not a or not b:
+        return 0.0
+    la, lb = len(a), len(b)
+    if min(la, lb) / max(la, lb) < 0.9:
+        return 0.0
+
+    def sample(text: str) -> str:
+        if len(text) <= 6000:
+            return text
+        mid = len(text) // 2
+        return text[:2000] + text[mid - 1000:mid + 1000] + text[-2000:]
+
+    return difflib.SequenceMatcher(None, sample(a), sample(b), autojunk=False).ratio()
+
+
+def _json_not_found(resp) -> Optional[str]:
+    """Reason string if *resp* is a JSON error envelope served with HTTP 200."""
+    ct = resp.headers.get("Content-Type", "")
+    if "json" not in ct.lower():
+        return None
+    try:
+        data = json.loads(resp.text)
+    except (ValueError, TypeError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    for key in _STATUS_KEYS:
+        value = data.get(key)
+        if isinstance(value, str) and value.isdigit():
+            value = int(value)
+        if isinstance(value, int) and not isinstance(value, bool) and value >= 400:
+            return f'JSON body reports "{key}": {value}'
+    message = " ".join(str(data.get(k, "")) for k in ("message", "error", "detail", "msg"))
+    if (data.get("success") is False or data.get("ok") is False or data.get("error")) \
+            and _NOT_FOUND_TEXT.search(message):
+        return f"JSON error envelope: {message.strip()[:80]!r}"
+    return None
 
 
 class APIScanner(ScannerBase):
@@ -135,7 +220,15 @@ class APIScanner(ScannerBase):
                 continue
 
             if r1.status_code == 200 and r2.status_code == 200:
-                # Both IDs return data — no authorization enforced
+                # Both IDs must return *distinct* API objects; an identical
+                # body or a "not found" envelope served with 200 is a
+                # catch-all route, not object data.
+                if not (self._is_api_content(r1) and self._is_api_content(r2)):
+                    continue
+                if r1.content == r2.content:
+                    continue
+                if self._soft_404_reason(r1, url1) or self._soft_404_reason(r2, url2):
+                    continue
                 self.findings.append(self._finding(
                     title="API1:2023 — Broken Object Level Authorization (BOLA)",
                     severity="HIGH",
@@ -159,6 +252,7 @@ class APIScanner(ScannerBase):
                     cwe_id="CWE-639",
                     url=url2,
                 ))
+                self.attach_response_context(self.findings[-1], r2)
                 break
 
     # ── API2: Broken Authentication ───────────────────────────────────────
@@ -168,11 +262,17 @@ class APIScanner(ScannerBase):
         Check for API endpoints accessible without any authentication token.
         """
         self._log(f"API2: Testing broken authentication on {endpoint}")
-        # Temporarily strip auth headers from a copy request
-        no_auth_headers = {
-            k: v for k, v in self.session.headers.items()
-            if k.lower() not in ("authorization", "x-api-key", "x-auth-token")
-        }
+        # A clone keeps the proxy, TLS and rate-limit settings; a bare requests.get()
+        # would bypass --proxy and the per-host governance.
+        from core.scanner_engine import clone_session
+        anonymous = clone_session(self.session)
+        anonymous.cookies.clear()
+        anonymous.auth = None
+        has_credentials = bool(self.session.cookies) or bool(self.session.auth)
+        for name in list(anonymous.headers):
+            if name.lower() in _CREDENTIAL_HEADERS:
+                del anonymous.headers[name]
+                has_credentials = True
 
         try:
             # With auth (baseline)
@@ -180,13 +280,7 @@ class APIScanner(ScannerBase):
             time.sleep(self.delay)
 
             # Without auth headers
-            resp_noauth = requests.get(
-                endpoint,
-                headers=no_auth_headers,
-                cookies={},
-                timeout=self.timeout,
-                verify=False,
-            )
+            resp_noauth = anonymous.get(endpoint, timeout=self.timeout)
             time.sleep(self.delay)
         except requests.RequestException:
             return
@@ -197,10 +291,15 @@ class APIScanner(ScannerBase):
                 and resp_noauth.status_code == resp_auth.status_code):
             # Check that it's returning API content, not a login page
             ct = resp_noauth.headers.get("Content-Type", "")
-            if any(t in ct for t in ("json", "xml")):
+            if (self._is_api_content(resp_noauth)
+                    and not self._soft_404_reason(resp_noauth, endpoint)):
+                # Without credentials there is nothing to compare with: the endpoint
+                # may be public on purpose, so that is only an indicator.
+                same_data = (has_credentials
+                             and _similarity(resp_auth.text, resp_noauth.text) >= 0.95)
                 self.findings.append(self._finding(
                     title="API2:2023 — API Endpoint Accessible Without Authentication",
-                    severity="HIGH",
+                    severity="HIGH" if same_data else "LOW",
                     description=(
                         f"The API endpoint '{endpoint}' returns HTTP 200 with "
                         f"structured data even when no authentication credentials "
@@ -222,6 +321,11 @@ class APIScanner(ScannerBase):
                     cwe_id="CWE-306",
                     url=endpoint,
                 ))
+                self.attach_response_context(self.findings[-1], resp_noauth)
+                self.findings[-1]["verification_status"] = "confirmed" if same_data else "suspected"
+                self.findings[-1]["verification_reason"] = (
+                    "Same data returned with and without the scan's credentials" if same_data
+                    else "Anonymous request returned data; the endpoint may be public by design")
 
     # ── API4: Unrestricted Resource Consumption ────────────────────────────
 
@@ -234,6 +338,7 @@ class APIScanner(ScannerBase):
         BURST = 15
         got_429 = False
         last_status = None
+        resp = None
 
         for i in range(BURST):
             try:
@@ -247,7 +352,11 @@ class APIScanner(ScannerBase):
             except requests.RequestException:
                 break
 
-        if not got_429 and last_status == 200:
+        # Only meaningful for an actual API response — a burst against an
+        # HTML page (homepage fallback, "/?wsdl") says nothing about API limits.
+        if (not got_429 and last_status == 200 and resp is not None
+                and self._is_api_content(resp)
+                and not self._soft_404_reason(resp, endpoint)):
             self.findings.append(self._finding(
                 title="API4:2023 — No Rate Limiting Detected on API Endpoint",
                 severity="MEDIUM",
@@ -272,14 +381,17 @@ class APIScanner(ScannerBase):
                 cwe_id="CWE-770",
                 url=endpoint,
             ))
+            self.attach_response_context(self.findings[-1], resp)
 
     # ── API5: Broken Function Level Authorization ─────────────────────────
 
     def _test_api5_bfla(self) -> None:
         """
-        Test whether admin-only API functions are accessible via HTTP
-        method changes (e.g., GET /api/users returns 403, but DELETE
-        /api/users returns 200).
+        Test whether admin-only API functions answer a read request.
+
+        Only GET is sent. Trying DELETE, PUT, PATCH or POST on an administrative
+        path could change or remove data on a server that really is vulnerable;
+        methods the server advertises are listed in the evidence instead.
         """
         self._log("API5: Testing Broken Function Level Authorization (BFLA)")
         admin_api_paths = [
@@ -291,7 +403,7 @@ class APIScanner(ScannerBase):
         ]
         for path in admin_api_paths:
             url = urljoin(self.target.rstrip("/") + "/", path.lstrip("/"))
-            for method in ("GET", "POST", "PUT", "DELETE", "PATCH"):
+            for method in ("GET",):
                 try:
                     resp = self.session.request(method, url,
                                                 timeout=self.timeout,
@@ -302,29 +414,48 @@ class APIScanner(ScannerBase):
 
                 if resp.status_code in (200, 201):
                     ct = resp.headers.get("Content-Type", "")
-                    if any(t in ct for t in ("json", "xml", "text/html")):
-                        self.findings.append(self._finding(
-                            title=f"API5:2023 — Admin API Function Accessible: {method} {path}",
-                            severity="HIGH",
-                            description=(
-                                f"The admin API endpoint '{path}' is accessible "
-                                f"via {method} without elevated authorization. "
-                                f"Broken function-level authorization allows "
-                                f"regular users or unauthenticated actors to "
-                                f"invoke privileged operations."
-                            ),
-                            evidence=f"{method} {url} → HTTP {resp.status_code}",
-                            recommendation=(
-                                "Implement role-based access control (RBAC) at "
-                                "the function level. Admin endpoints should "
-                                "verify the 'admin' or 'superuser' role claim "
-                                "on every request, regardless of HTTP method."
-                            ),
-                            owasp_id="API5:2023",
-                            cwe_id="CWE-285",
-                            url=url,
-                        ))
-                        break
+                    if not any(t in ct for t in ("json", "xml", "text/html")):
+                        continue
+                    if "text/html" in ct and _LOGIN_PAGE.search(resp.text or ""):
+                        continue          # a login form is the access control working
+                    reason = self._soft_404_reason(resp, url)
+                    if reason:
+                        self._log(f"API5: {method} {url} skipped — {reason}")
+                        continue
+                    self.findings.append(self._finding(
+                        title=f"API5:2023 — Admin API Function Accessible: {method} {path}",
+                        severity="HIGH",
+                        description=(
+                            f"The admin API endpoint '{path}' is accessible "
+                            f"via {method} without elevated authorization. "
+                            f"Broken function-level authorization allows "
+                            f"regular users or unauthenticated actors to "
+                            f"invoke privileged operations."
+                        ),
+                        evidence=(f"{method} {url} → HTTP {resp.status_code}"
+                                  + self._advertised_methods(url)),
+                        recommendation=(
+                            "Implement role-based access control (RBAC) at "
+                            "the function level. Admin endpoints should "
+                            "verify the 'admin' or 'superuser' role claim "
+                            "on every request, regardless of HTTP method."
+                        ),
+                        owasp_id="API5:2023",
+                        cwe_id="CWE-285",
+                        url=url,
+                    ))
+                    self.attach_response_context(self.findings[-1], resp)
+                    break
+
+    def _advertised_methods(self, url: str) -> str:
+        """Evidence suffix naming the methods an OPTIONS request reports."""
+        try:
+            allow = self.session.options(url, timeout=self.timeout,
+                                         allow_redirects=False).headers.get("Allow", "")
+            time.sleep(self.delay)
+        except requests.RequestException:
+            return ""
+        return f"; server advertises: {allow[:80]} (not tested)" if allow else ""
 
     # ── API8: Security Misconfiguration ───────────────────────────────────
 
@@ -375,6 +506,7 @@ class APIScanner(ScannerBase):
                     cwe_id="CWE-942",
                     url=endpoint,
                 ))
+                self.attach_response_context(self.findings[-1], resp)
                 break
 
             if acao == origin and origin in ("https://evil.com",
@@ -400,6 +532,7 @@ class APIScanner(ScannerBase):
                     cwe_id="CWE-942",
                     url=endpoint,
                 ))
+                self.attach_response_context(self.findings[-1], resp)
                 break
 
     def _test_api8_verbose_errors(self, endpoint: str) -> None:
@@ -407,13 +540,6 @@ class APIScanner(ScannerBase):
         Send a malformed request to see if the API returns verbose stack
         traces or internal error details.
         """
-        VERBOSE_SIGNATURES = [
-            "traceback", "at line", "exception in thread",
-            "java.lang", "org.springframework", "django.core",
-            "at com.", "at sun.reflect", "NullPointerException",
-            "stack overflow", "syntax error", "undefined method",
-            "psycopg2", "sqlalchemy", "hibernate",
-        ]
         try:
             # Send a clearly invalid JSON body
             resp = self.session.post(
@@ -426,20 +552,19 @@ class APIScanner(ScannerBase):
         except requests.RequestException:
             return
 
-        body_lower = resp.text.lower()
-        for sig in VERBOSE_SIGNATURES:
-            if sig.lower() in body_lower:
+        for sig, pattern in _VERBOSE_ERRORS:
+            if pattern.search(resp.text):
                 self.findings.append(self._finding(
                     title="API8:2023 — Verbose Error / Stack Trace Exposed",
                     severity="MEDIUM",
                     description=(
                         f"Sending an invalid request to '{endpoint}' caused "
                         f"the API to return a verbose error message containing "
-                        f"the signature '{sig}'. Stack traces and framework "
+                        f"a {sig}. Stack traces and framework "
                         f"details aid attackers in fingerprinting the tech "
                         f"stack and identifying exploitable components."
                     ),
-                    evidence=f"Signature '{sig}' found in {resp.status_code} response",
+                    evidence=f"{sig} found in {resp.status_code} response",
                     recommendation=(
                         "Configure your framework to return generic error "
                         "messages to clients. Log detailed errors server-side "
@@ -450,6 +575,7 @@ class APIScanner(ScannerBase):
                     cwe_id="CWE-209",
                     url=endpoint,
                 ))
+                self.attach_response_context(self.findings[-1], resp)
                 break
 
     # ── API9: Improper Inventory Management ───────────────────────────────
@@ -460,10 +586,6 @@ class APIScanner(ScannerBase):
         and unadvertised endpoints that indicate poor API inventory management.
         """
         self._log("API9: Testing for exposed API docs and shadow APIs")
-        DOC_SIGNATURES = [
-            "swagger", "openapi", "api documentation",
-            "try it out", "authorize", "schema",
-        ]
         DEPRECATED_VERSIONS = ["/api/v0/", "/api/beta/", "/api/dev/",
                                 "/api/internal/", "/api/private/"]
 
@@ -484,8 +606,8 @@ class APIScanner(ScannerBase):
             if resp.status_code != 200 or len(resp.content) < 100:
                 continue
 
-            body_lower = resp.text.lower()
-            if any(sig in body_lower for sig in DOC_SIGNATURES):
+            kind = self._documentation_kind(path, resp)
+            if kind and not self._soft_404_reason(resp, url):
                 self.findings.append(self._finding(
                     title=f"API9:2023 — API Documentation Exposed: {path}",
                     severity="MEDIUM",
@@ -496,7 +618,7 @@ class APIScanner(ScannerBase):
                         f"parameters, and authentication requirements, "
                         f"significantly reducing reconnaissance effort."
                     ),
-                    evidence=f"HTTP 200, {len(resp.content)} bytes, doc signature found",
+                    evidence=f"HTTP 200, {len(resp.content)} bytes, {kind} detected",
                     recommendation=(
                         "Restrict API documentation to authenticated users or "
                         "internal networks only. In production, disable "
@@ -507,6 +629,7 @@ class APIScanner(ScannerBase):
                     cwe_id="CWE-200",
                     url=url,
                 ))
+                self.attach_response_context(self.findings[-1], resp)
 
         # Check for deprecated / shadow API versions
         for path in DEPRECATED_VERSIONS:
@@ -518,7 +641,9 @@ class APIScanner(ScannerBase):
             except requests.RequestException:
                 continue
 
-            if resp.status_code == 200 and len(resp.content) > 50:
+            if (resp.status_code == 200 and len(resp.content) > 50
+                    and self._is_api_content(resp)
+                    and not self._soft_404_reason(resp, url)):
                 self.findings.append(self._finding(
                     title=f"API9:2023 — Shadow / Deprecated API Version Accessible: {path}",
                     severity="HIGH",
@@ -539,6 +664,90 @@ class APIScanner(ScannerBase):
                     cwe_id="CWE-1059",
                     url=url,
                 ))
+                self.attach_response_context(self.findings[-1], resp)
+
+    @staticmethod
+    def _documentation_kind(path: str, resp) -> Optional[str]:
+        """
+        Name of the API description actually served by *resp*, or ``None``.
+        Each kind needs its own specific fingerprint.
+        """
+        ct = resp.headers.get("Content-Type", "").lower()
+        body = resp.text or ""
+        lower = body.lower()
+        p = path.lower()
+        if "wsdl" in p:
+            looks_xml = "xml" in ct or lower.lstrip().startswith("<?xml")
+            return "WSDL service description" if looks_xml and _WSDL_ROOT.search(body) else None
+        if "actuator" in p:
+            return ("Spring Boot actuator endpoint"
+                    if "json" in ct and any(m in lower for m in _ACTUATOR_MARKERS) else None)
+        if _OPENAPI_SPEC.search(body[:4096]) and ('"paths"' in lower or "paths:" in lower
+                                                  or "json" in ct or "yaml" in ct):
+            return "OpenAPI/Swagger specification"
+        if "html" in ct and any(m in lower for m in _DOC_UI_MARKERS):
+            return "interactive API documentation UI"
+        if "graphql" in p and "json" in ct and any(m in lower for m in _GRAPHQL_JSON_MARKERS):
+            return "GraphQL endpoint"
+        return None
+
+    # ── Internal: soft-404 / catch-all detection ──────────────────────────
+
+    def _is_api_content(self, resp) -> bool:
+        ct = resp.headers.get("Content-Type", "").lower()
+        return any(t in ct for t in self.API_CONTENT_TYPES)
+
+    def _get_quiet(self, url: str):
+        try:
+            resp = self.session.get(url, timeout=self.timeout, allow_redirects=False)
+            time.sleep(self.delay)
+            return resp
+        except requests.RequestException:
+            return None
+
+    def _canary_for(self, url: str):
+        """
+        Response for a random, certainly-nonexistent sibling of *url*
+        (same parent directory), fetched once per directory and cached.
+        """
+        cache = self.__dict__.setdefault("_canary_cache", {})
+        path = urlsplit(url).path or "/"
+        parent = path[: path.rstrip("/").rfind("/") + 1] or "/"
+        if parent not in cache:
+            probe = urljoin(self.target.rstrip("/") + "/",
+                            parent.lstrip("/") + f"awptf-{secrets.token_hex(6)}")
+            cache[parent] = self._get_quiet(probe)
+        return cache[parent]
+
+    def _homepage(self):
+        if "_homepage_resp" not in self.__dict__:
+            self._homepage_resp = self._get_quiet(self.target.rstrip("/") + "/")
+        return self._homepage_resp
+
+    def _soft_404_reason(self, resp, url: str) -> Optional[str]:
+        """
+        Why a 2xx *resp* for *url* is not a real resource, or ``None``.
+
+        Catches: JSON "not found" envelopes served with 200, catch-all routes
+        that answer a random path identically, and URLs (e.g. ``/?wsdl``) that
+        simply return the homepage.
+        """
+        reason = _json_not_found(resp)
+        if reason:
+            return reason
+        body = resp.text or ""
+        canary = self._canary_for(url)
+        if (canary is not None and canary.status_code == resp.status_code
+                and _similarity(body, canary.text or "") >= 0.9):
+            return "response matches a random nonexistent path (catch-all route)"
+        parts = urlsplit(url)
+        is_homepage = parts.path.rstrip("/") == "" and not parts.query
+        if not is_homepage:
+            home = self._homepage()
+            if (home is not None and home.status_code == resp.status_code
+                    and _similarity(body, home.text or "") >= 0.95):
+                return "response is the site homepage, not a distinct resource"
+        return None
 
     # ── Internal: Endpoint Discovery ──────────────────────────────────────
 
@@ -563,11 +772,14 @@ class APIScanner(ScannerBase):
             except requests.RequestException:
                 continue
 
-            if resp.status_code in (200, 201):
-                ct = resp.headers.get("Content-Type", "")
-                if (any(t in ct for t in self.API_CONTENT_TYPES)
-                        or len(resp.content) > 100):
-                    discovered.append(url)
-                    self._log(f"Discovered API endpoint: {url}")
+            # An API endpoint answers with an API content type; a large HTML
+            # page is just the website (e.g. "/?wsdl" returning the homepage).
+            if resp.status_code in (200, 201) and self._is_api_content(resp):
+                reason = self._soft_404_reason(resp, url)
+                if reason:
+                    self._log(f"Skipping {url}: {reason}")
+                    continue
+                discovered.append(url)
+                self._log(f"Discovered API endpoint: {url}")
 
         return discovered

@@ -1,0 +1,362 @@
+"""Generic tool wrapper for any ScannerBase subclass (Layer 2).
+
+Instantiates the underlying AWPTF module, runs it against the target, copies its
+findings through **unchanged** (schema preserved), registers each finding's
+captured response context into the evidence store, and tags findings with
+``source="agentic"``, the run id, the step, and an ``evidence_ref``.
+
+It never alters detection or verification. The host policy is re-validated
+before any request (docs/AGENTIC_DESIGN.md §F, §H.3): block list -> allow list
+-> scope; a refused target yields ``status="skipped"`` and makes no requests.
+Agentic findings reach ``confirmed`` only later, via the existing
+``core/verification.py`` — the wrapper does not finalise verification.
+
+Phase 2 (docs/AGENTIC_DESIGN.md §H.4, §H.1):
+
+* every request/response exchange the module makes is captured in the evidence
+  store by a ``requests.Session`` proxy (:class:`RecordingSession`); a session
+  clone made by the module inherits the recorder for the duration of the call
+  (``core.scanner_engine.clone_session`` is patched and restored in ``finally``);
+* the exchange ids are additive — ``finding["evidence_refs"]`` and
+  ``ToolResult.meta["traffic_refs"]`` — while ``ToolResult.requests`` keeps its
+  Phase 1 meaning (the finding evidence refs);
+* each tool call appends one outcome to the run's coverage ledger
+  (:class:`agentic.coverage.CoverageLedger`, §H.1).
+"""
+from __future__ import annotations
+
+import contextlib
+import json
+import threading
+import time
+from typing import Any, Dict, Iterator, List, Optional
+from urllib.parse import urlsplit
+
+from agentic.tools.base_tool import ExecutionContext, ToolResult, make_result
+from core.scope import is_allowed, is_blocked, is_in_scope
+
+from modules.header_auditor import HeaderAuditor
+from modules.info_disclosure import InfoDisclosureScanner
+from modules.sql_injection import SQLiScanner
+from modules.xss_scanner import XSSScanner
+from modules.broken_access_control import BrokenAccessControlScanner
+from modules.cryptographic_failures import CryptographicFailuresScanner
+from modules.broken_auth_scanner import BrokenAuthScanner
+from modules.ssrf_scanner import SSRFScanner
+from modules.api_scanner import APIScanner
+from modules.ai_scanner import AIScanner
+
+# module name -> {class, declared worst-case side_effect}. The declared
+# side_effect is the whole module's worst case; per-action policy is
+# agentic.classify_action. Classified conservatively (docs/AGENTIC_DESIGN.md §B):
+#   * sqli/xss submit POST forms -> state_changing
+#   * ssrf issues metadata/internal probes -> state_changing
+#   * api issues write verbs -> state_changing
+#   * bac does verb tampering -> state_changing
+#   * auth makes login attempts -> state_changing
+#   * ai POSTs a live prompt via the shared session -> state_changing (worst case)
+MODULE_SPECS: Dict[str, Dict[str, Any]] = {
+    "headers": {"cls": HeaderAuditor,                "side_effect": "read_only"},
+    "info":    {"cls": InfoDisclosureScanner,        "side_effect": "read_only"},
+    "sqli":    {"cls": SQLiScanner,                  "side_effect": "state_changing"},
+    "xss":     {"cls": XSSScanner,                   "side_effect": "state_changing"},
+    "bac":     {"cls": BrokenAccessControlScanner,   "side_effect": "state_changing"},
+    "crypto":  {"cls": CryptographicFailuresScanner, "side_effect": "read_only"},
+    "auth":    {"cls": BrokenAuthScanner,            "side_effect": "state_changing"},
+    "ssrf":    {"cls": SSRFScanner,                  "side_effect": "state_changing"},
+    "api":     {"cls": APIScanner,                   "side_effect": "state_changing"},
+    "ai":      {"cls": AIScanner,                    "side_effect": "state_changing"},
+}
+
+
+def _body_text(value: Any) -> Optional[str]:
+    """Render a request body (str / bytes / dict) as text for the evidence store."""
+    if value is None:
+        return None
+    if isinstance(value, bytes):
+        return value.decode("utf-8", errors="replace")
+    if isinstance(value, str):
+        return value
+    try:
+        return json.dumps(value, default=str)
+    except (TypeError, ValueError):          # pragma: no cover - defensive
+        return str(value)
+
+
+class _Recorder:
+    """Collects the evidence ids of every exchange made during one tool call."""
+
+    def __init__(self, store: Any, step: int) -> None:
+        self.store = store
+        self.step = step
+        self.ids: List[str] = []
+        self._lock = threading.Lock()
+
+    def record(
+        self,
+        *,
+        method: str,
+        url: str,
+        request_headers: Optional[Dict[str, Any]] = None,
+        request_body: Optional[str] = None,
+        response_status: Optional[int] = None,
+        response_headers: Optional[Dict[str, Any]] = None,
+        response_body: Optional[str] = None,
+    ) -> str:
+        eid = self.store.record(
+            step=self.step, method=method, url=url,
+            request_headers=dict(request_headers or {}),
+            request_body=request_body,
+            response_status=response_status,
+            response_headers=dict(response_headers or {}),
+            response_body=response_body,
+        )
+        with self._lock:
+            self.ids.append(eid)
+        return eid
+
+    def snapshot(self) -> List[str]:
+        with self._lock:
+            return list(self.ids)
+
+
+class RecordingSession:
+    """``requests.Session`` proxy that records every exchange (§H.4).
+
+    The module keeps its normal ``requests.Response`` objects (so
+    ``attach_response_context`` is unchanged); only the session object is a
+    proxy. Attribute access (``cookies``, ``headers``, ``auth``, ...) is
+    delegated to the wrapped session.
+    """
+
+    def __init__(self, session: Any, recorder: _Recorder) -> None:
+        self._session = session
+        self._recorder = recorder
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._session, name)
+
+    def __enter__(self) -> "RecordingSession":
+        return self
+
+    def __exit__(self, *exc_info: Any) -> None:
+        self.close()
+
+    def request(self, method: str, url: str, **kwargs: Any) -> Any:
+        try:
+            resp = self._session.request(method, url, **kwargs)
+        except Exception:
+            self._record_failure(method, url, kwargs)
+            raise
+        self._record_response(method, url, resp)
+        return resp
+
+    def get(self, url: str, **kwargs: Any) -> Any:
+        return self.request("GET", url, **kwargs)
+
+    def head(self, url: str, **kwargs: Any) -> Any:
+        return self.request("HEAD", url, **kwargs)
+
+    def options(self, url: str, **kwargs: Any) -> Any:
+        return self.request("OPTIONS", url, **kwargs)
+
+    def delete(self, url: str, **kwargs: Any) -> Any:
+        return self.request("DELETE", url, **kwargs)
+
+    def put(self, url: str, data: Any = None, **kwargs: Any) -> Any:
+        return self.request("PUT", url, data=data, **kwargs)
+
+    def patch(self, url: str, data: Any = None, **kwargs: Any) -> Any:
+        return self.request("PATCH", url, data=data, **kwargs)
+
+    def post(self, url: str, data: Any = None, json: Any = None, **kwargs: Any) -> Any:
+        return self.request("POST", url, data=data, json=json, **kwargs)
+
+    def _record_response(self, method: str, url: str, resp: Any) -> None:
+        req = getattr(resp, "request", None)
+        try:
+            body_text = resp.text
+        except Exception:                    # pragma: no cover - defensive
+            body_text = None
+        self._recorder.record(
+            method=str(getattr(req, "method", method) or method).upper(),
+            url=str(getattr(req, "url", url) or url),
+            request_headers=dict(getattr(req, "headers", {}) or {}),
+            request_body=_body_text(getattr(req, "body", None)),
+            response_status=getattr(resp, "status_code", None),
+            response_headers=dict(getattr(resp, "headers", {}) or {}),
+            response_body=body_text,
+        )
+
+    def _record_failure(self, method: str, url: str, kwargs: Dict[str, Any]) -> None:
+        body = kwargs.get("data")
+        if body is None:
+            body = kwargs.get("json")
+        self._recorder.record(
+            method=str(method).upper(),
+            url=str(url),
+            request_headers=dict(kwargs.get("headers") or {}),
+            request_body=_body_text(body),
+        )
+
+
+@contextlib.contextmanager
+def _recording_clone_session(recorder: Optional[_Recorder]) -> Iterator[None]:
+    """Make ``clone_session`` clones inherit the recorder for this call (§H.4).
+
+    ``api_scanner`` and ``broken_auth_scanner`` clone the shared session to get
+    a clean cookie jar; that traffic must not escape the capture. The original
+    ``clone_session`` is restored in ``finally``.
+    """
+    if recorder is None:
+        yield
+        return
+    from core import scanner_engine
+
+    original = scanner_engine.clone_session
+
+    def _clone(base: Any) -> Any:
+        clone = original(base)
+        if isinstance(base, RecordingSession):
+            return RecordingSession(clone, recorder)
+        return clone
+
+    scanner_engine.clone_session = _clone
+    try:
+        yield
+    finally:
+        scanner_engine.clone_session = original
+
+
+class AwptfScanTool:
+    """Wraps one AWPTF module as an agentic tool."""
+
+    def __init__(self, module_name: str) -> None:
+        if module_name not in MODULE_SPECS:
+            raise ValueError(
+                f"unknown module: {module_name!r}; valid: {sorted(MODULE_SPECS)}"
+            )
+        spec = MODULE_SPECS[module_name]
+        self.name = module_name
+        self._cls = spec["cls"]
+        self.side_effect = spec["side_effect"]
+        self.estimated_cost: Dict[str, int] = {"requests": 0, "tokens": 0}
+
+    def validate_inputs(self, inputs: dict) -> None:
+        url = inputs.get("url")
+        if not url or not isinstance(url, str):
+            raise ValueError("inputs['url'] (str) is required")
+
+    def _instantiate(self, url: str, ctx: ExecutionContext, session: Any = None):
+        return self._cls(
+            session=ctx.session if session is None else session,
+            target_url=url,
+            verbose=ctx.verbose,
+            timeout=ctx.timeout,
+            delay=ctx.delay,
+        )
+
+    def _record_coverage(self, ctx: ExecutionContext, url: str, inputs: dict, *,
+                         status: str, finding_count: int,
+                         evidence_refs: List[str]) -> None:
+        """Append this tool call's outcome to the run coverage ledger (§H.1)."""
+        ledger = getattr(ctx, "coverage", None)
+        if ledger is None:
+            return
+        try:
+            endpoint = urlsplit(url).path or "/"
+        except ValueError:                   # pragma: no cover - defensive
+            endpoint = ""
+        ledger.record(
+            url=url,
+            parameter=str(inputs.get("parameter") or ""),
+            endpoint=endpoint,
+            module=self.name,
+            action_kind=str(getattr(ctx, "action_kind", "") or ""),
+            status=status,
+            finding_count=finding_count,
+            evidence_refs=evidence_refs,
+        )
+
+    def _skipped(self, ctx: ExecutionContext, url: str, inputs: dict,
+                 error: str, reason: str) -> ToolResult:
+        self._record_coverage(ctx, url, inputs, status="skipped",
+                              finding_count=0, evidence_refs=[])
+        return make_result(status="skipped", error=error, meta={"reason": reason})
+
+    def run(self, inputs: dict, ctx: ExecutionContext) -> ToolResult:
+        self.validate_inputs(inputs)
+        url = inputs["url"]
+
+        # Host policy is re-validated BEFORE any request (docs/AGENTIC_DESIGN.md
+        # §F, §H.3): block list first, then the allow-list intersection, then
+        # scope. A blocked host is refused even when it is in scope.
+        if is_blocked(url, ctx.block_hosts):
+            return self._skipped(ctx, url, inputs, "host blocked", "host_blocked")
+        if ctx.allow_hosts and not is_allowed(url, ctx.allow_hosts):
+            return self._skipped(ctx, url, inputs, f"host not allowed: {url}",
+                                 "host_not_allowed")
+        if not is_in_scope(url, ctx.scope_list):
+            return self._skipped(ctx, url, inputs, f"target out of scope: {url}",
+                                 "out_of_scope")
+
+        # §H.4: every exchange of the tool call is captured, not just the one
+        # behind a finding. No evidence store -> no capture, no wrapper.
+        recorder: Optional[_Recorder] = None
+        session: Any = ctx.session
+        if ctx.evidence_store is not None:
+            recorder = _Recorder(ctx.evidence_store, step=ctx.step)
+            session = RecordingSession(ctx.session, recorder)
+
+        start = time.time()
+        try:
+            with _recording_clone_session(recorder):
+                module = self._instantiate(url, ctx, session)
+                findings: List[dict] = module.scan() or []
+        except Exception as exc:  # module-error isolation
+            self._record_coverage(ctx, url, inputs, status="error", finding_count=0,
+                                  evidence_refs=recorder.snapshot() if recorder else [])
+            return make_result(
+                status="error",
+                error=f"{type(exc).__name__}: {exc}",
+                meta={"latency": round(time.time() - start, 3)},
+            )
+
+        traffic_ids: List[str] = recorder.snapshot() if recorder is not None else []
+        evidence_ids: List[str] = []
+        for finding in findings:
+            # Tag provenance; do NOT touch verification_status here.
+            finding["source"] = "agentic"
+            finding["agentic_run_id"] = ctx.run_id
+            finding["agentic_step"] = ctx.step
+            if ctx.evidence_store is not None:
+                eid = ctx.evidence_store.record(
+                    step=ctx.step,
+                    method="GET",
+                    url=finding.get("url") or url,
+                    response_status=finding.get("response_status"),
+                    response_headers=finding.get("response_headers"),
+                    response_body=(finding.get("_response_body_full")
+                                   or finding.get("response_body_excerpt")),
+                    request_body=finding.get("payload_sent"),
+                )
+                finding["evidence_ref"] = eid
+                evidence_ids.append(eid)
+                if traffic_ids:
+                    # Additive full-traffic evidence for the same finding (§H.4).
+                    finding["evidence_refs"] = list(traffic_ids)
+
+        self._record_coverage(
+            ctx, url, inputs, status="ok", finding_count=len(findings),
+            evidence_refs=list(dict.fromkeys(traffic_ids + evidence_ids)),
+        )
+        meta: Dict[str, Any] = {"latency": round(time.time() - start, 3),
+                                "count": len(findings)}
+        if recorder is not None:
+            meta["traffic_refs"] = list(traffic_ids)
+        return make_result(
+            findings=findings,
+            requests=evidence_ids,       # Phase 1 meaning: the finding evidence refs
+            status="ok",
+            meta=meta,
+        )

@@ -4,6 +4,8 @@
 output/
 *.log
 logs/
+# Holds a DVWA session cookie
+research/evaluation/dvwa_session.json
 
 # =========================
 # Python
@@ -76,4 +78,5 @@ Thumbs.db
 # =========================
 build/
 dist/
-*.egg-info/
+*.egg-info/awptf-web-console/
+run.txt

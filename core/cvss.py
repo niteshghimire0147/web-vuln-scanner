@@ -229,6 +229,105 @@ PRESETS: dict[str, CVSSMetrics] = {
     "prompt_injection": CVSSMetrics(
         AV="N", AC="L", PR="N", UI="N", S="C", C="H", I="H", A="N"
     ),
+    "path_traversal": CVSSMetrics(
+        AV="N", AC="L", PR="N", UI="N", S="U", C="H", I="N", A="N"
+    ),
+    "missing_header": CVSSMetrics(
+        AV="N", AC="H", PR="N", UI="R", S="U", C="N", I="L", A="N"
+    ),
+    "cookie_flags": CVSSMetrics(
+        AV="N", AC="H", PR="N", UI="R", S="U", C="L", I="N", A="N"
+    ),
+    "cors_misconfig": CVSSMetrics(
+        AV="N", AC="L", PR="N", UI="R", S="U", C="H", I="N", A="N"
+    ),
+    "rate_limit": CVSSMetrics(
+        AV="N", AC="L", PR="N", UI="N", S="U", C="N", I="N", A="L"
+    ),
+    # Severity-based fallbacks, used only when neither the CWE nor the title
+    # identifies the vulnerability class. Marked cvss_source="severity".
+    "generic_critical": CVSSMetrics(
+        AV="N", AC="L", PR="N", UI="N", S="U", C="H", I="H", A="H"
+    ),
+    "generic_high": CVSSMetrics(
+        AV="N", AC="L", PR="N", UI="N", S="U", C="H", I="N", A="N"
+    ),
+    "generic_medium": CVSSMetrics(
+        AV="N", AC="L", PR="N", UI="R", S="U", C="L", I="L", A="N"
+    ),
+    "generic_low": CVSSMetrics(
+        AV="N", AC="H", PR="N", UI="R", S="U", C="L", I="N", A="N"
+    ),
+    "generic_info": CVSSMetrics(
+        AV="N", AC="L", PR="N", UI="N", S="U", C="N", I="N", A="N"
+    ),
+}
+
+# CWE identifier → preset. Checked first: the CWE is the most precise signal.
+CWE_TO_PRESET: dict[str, str] = {
+    "CWE-89":   "sqli_critical",
+    "CWE-79":   "xss_reflected",
+    "CWE-639":  "idor",
+    "CWE-284":  "idor",
+    "CWE-285":  "idor",
+    "CWE-862":  "idor",
+    "CWE-863":  "idor",
+    "CWE-22":   "path_traversal",
+    "CWE-918":  "ssrf_cloud_metadata",
+    "CWE-287":  "broken_auth",
+    "CWE-307":  "broken_auth",
+    "CWE-347":  "broken_auth",
+    "CWE-384":  "broken_auth",
+    "CWE-521":  "broken_auth",
+    "CWE-613":  "broken_auth",
+    "CWE-798":  "broken_auth",
+    "CWE-1391": "broken_auth",
+    "CWE-319":  "missing_hsts",
+    "CWE-523":  "missing_hsts",
+    "CWE-311":  "missing_hsts",
+    "CWE-614":  "cookie_flags",
+    "CWE-1004": "cookie_flags",
+    "CWE-1275": "cookie_flags",
+    "CWE-942":  "cors_misconfig",
+    "CWE-770":  "rate_limit",
+    "CWE-799":  "rate_limit",
+    "CWE-693":  "missing_header",
+    "CWE-1021": "missing_header",
+    "CWE-200":  "info_disclosure",
+    "CWE-209":  "info_disclosure",
+    "CWE-497":  "info_disclosure",
+    "CWE-538":  "info_disclosure",
+    "CWE-548":  "info_disclosure",
+    "CWE-1427": "prompt_injection",
+}
+
+# Title keyword → preset, ordered most-specific first. Used when no CWE matches.
+KEYWORD_TO_PRESET: list[tuple[tuple[str, ...], str]] = [
+    (("sql injection", "sqli"),                          "sqli_critical"),
+    (("xss", "cross-site scripting"),                    "xss_reflected"),
+    (("ssrf", "server-side request"),                    "ssrf_cloud_metadata"),
+    (("path traversal", "directory traversal"),          "path_traversal"),
+    (("idor", "bola", "broken object", "object level"),  "idor"),
+    (("prompt injection", "llm", "jailbreak"),           "prompt_injection"),
+    (("jwt", "default credential", "broken auth",
+      "authentication", "lockout", "session"),           "broken_auth"),
+    (("hsts", "http transmission", "cleartext",
+      "plaintext", "unencrypted"),                       "missing_hsts"),
+    (("cookie",),                                        "cookie_flags"),
+    (("cors",),                                          "cors_misconfig"),
+    (("rate limit", "rate-limit"),                       "rate_limit"),
+    (("header",),                                        "missing_header"),
+    (("disclosure", "exposed", "version", "stack trace",
+      "directory listing"),                              "info_disclosure"),
+]
+
+SEVERITY_TO_PRESET: dict[str, str] = {
+    "CRITICAL":      "generic_critical",
+    "HIGH":          "generic_high",
+    "MEDIUM":        "generic_medium",
+    "LOW":           "generic_low",
+    "INFORMATIONAL": "generic_info",
+    "INFO":          "generic_info",
 }
 
 
@@ -242,41 +341,44 @@ def score_from_preset(preset_key: str) -> dict:
     return calculate(PRESETS[preset_key])
 
 
+def select_preset(finding: dict) -> tuple[str, str]:
+    """
+    Choose a CVSS preset for a finding.
+
+    Order of precedence:
+      1. CWE identifier            (cvss_source = "cwe")
+      2. Title / type keywords     (cvss_source = "keyword")
+      3. Scanner-assigned severity (cvss_source = "severity")
+
+    Returns:
+        (preset_key, source)
+    """
+    cwe = str(finding.get("cwe_id", "")).strip().upper()
+    if cwe in CWE_TO_PRESET:
+        return CWE_TO_PRESET[cwe], "cwe"
+
+    text = " ".join(
+        str(finding.get(k, "")) for k in ("type", "title")
+    ).lower()
+    for keywords, preset in KEYWORD_TO_PRESET:
+        if any(kw in text for kw in keywords):
+            return preset, "keyword"
+
+    severity = str(finding.get("severity", "")).upper()
+    return SEVERITY_TO_PRESET.get(severity, "generic_info"), "severity"
+
+
 def score_finding(finding: dict) -> dict:
     """
-    Auto-assign a CVSS score to a finding dict based on its 'type' field.
-    Adds 'cvss' key to the finding in-place and returns it.
+    Auto-assign a CVSS v3.1 score to a finding dict.
+
+    Adds 'cvss' (score dict, including 'preset' and 'source') to the
+    finding in-place and returns it. The scanner's own 'severity' field
+    is left unchanged so both values remain visible in reports.
     """
-    vuln_type = finding.get("type", "").lower()
-
-    # Map finding types to CVSS preset keys
-    type_to_preset = {
-        "sql injection":             "sqli_critical",
-        "sqli":                      "sqli_critical",
-        "sql":                       "sqli_critical",
-        "xss":                       "xss_reflected",
-        "cross-site scripting":      "xss_reflected",
-        "idor":                      "idor",
-        "broken object":             "idor",
-        "ssrf":                      "ssrf_cloud_metadata",
-        "server-side request":       "ssrf_cloud_metadata",
-        "broken auth":               "broken_auth",
-        "authentication":            "broken_auth",
-        "jwt":                       "broken_auth",
-        "hsts":                      "missing_hsts",
-        "header":                    "missing_hsts",
-        "information disclosure":    "info_disclosure",
-        "api":                       "api_bola",
-        "bola":                      "api_bola",
-        "prompt injection":          "prompt_injection",
-        "llm":                       "prompt_injection",
-    }
-
-    preset_key = "info_disclosure"  # default
-    for key, preset in type_to_preset.items():
-        if key in vuln_type:
-            preset_key = preset
-            break
-
-    finding["cvss"] = score_from_preset(preset_key)
+    preset_key, source = select_preset(finding)
+    result = score_from_preset(preset_key)
+    result["preset"] = preset_key
+    result["source"] = source
+    finding["cvss"] = result
     return finding

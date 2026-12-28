@@ -5,19 +5,22 @@ Tests for:
 - Default credentials on admin/login endpoints
 - Weak session token entropy (short / predictable tokens)
 - Missing account lockout (brute-force protection)
-- Insecure password reset flows
-- Session fixation indicators
-- JWT security issues (algorithm confusion, weak secrets, missing validation)
+- Password reset tokens exposed in URLs
+- JWT issues (unsigned tokens, weak HMAC secrets, missing expiry)
 """
 import base64
+import hashlib
+import hmac
 import json
+import math
 import re
 import time
 from typing import List, Optional
-from urllib.parse import urljoin
+from urllib.parse import urljoin, urlparse
 
 import requests
-from .scanner_base import ScannerBase
+from bs4 import BeautifulSoup
+from .scanner_base import ScannerBase, fill_form
 
 
 class BrokenAuthScanner(ScannerBase):
@@ -65,10 +68,17 @@ class BrokenAuthScanner(ScannerBase):
         r"eyJ[A-Za-z0-9_\-]+\.eyJ[A-Za-z0-9_\-]+\.[A-Za-z0-9_\-]*"
     )
 
+    # Tried offline against a token the scan already holds; nothing is sent.
     WEAK_JWT_SECRETS = [
         "secret", "password", "123456", "test", "key", "jwt",
         "change_me", "your_jwt_secret", "mysecret",
     ]
+    _JWT_HASHES = {"HS256": hashlib.sha256, "HS384": hashlib.sha384, "HS512": hashlib.sha512}
+
+    SESSION_COOKIE = re.compile(r"sess|(?:^|[_-])sid(?:$|[_-])|auth|token", re.I)
+    MIN_TOKEN_BITS = 64         # OWASP Session Management Cheat Sheet minimum
+
+    LOGGED_IN = re.compile(r"\b(?:log ?out|sign ?out|log ?off|my account)\b", re.I)
 
     def scan(self) -> List[dict]:
         """Run all broken-auth checks."""
@@ -103,78 +113,108 @@ class BrokenAuthScanner(ScannerBase):
 
     # ── Default Credentials ───────────────────────────────────────────────
 
+    def _login_attempt(self, login_url: str, username: str, password: str):
+        """
+        Submit one login the way a browser would, in a session of its own.
+
+        The page's own form supplies the field names, the action and any hidden
+        value (anti-CSRF token). Endpoints without a password form get the
+        conventional ``username`` / ``password`` / ``email`` fields.
+        """
+        from core.scanner_engine import clone_session
+        session = clone_session(self.session)
+        session.cookies.clear()         # an existing login would look like a success
+
+        action = login_url
+        data = {"username": username, "password": password, "email": username}
+        try:
+            page = session.get(login_url, timeout=self.timeout)
+            time.sleep(self.delay)
+            for form in BeautifulSoup(page.text, "html.parser").find_all("form"):
+                inputs = [{"name": i.get("name", ""), "type": (i.get("type") or "text").lower(),
+                           "value": i.get("value", "")} for i in form.find_all("input")]
+                if not any(i["type"] == "password" and i["name"] for i in inputs):
+                    continue
+                target = urljoin(page.url, form.get("action") or "")
+                if urlparse(target).netloc != urlparse(self.target).netloc:
+                    break               # never post credentials to another host
+                action = target
+                data = fill_form(inputs, username)
+                data.update({i["name"]: password for i in inputs
+                             if i["type"] == "password" and i["name"]})
+                break
+        except requests.RequestException:
+            pass
+        return session.post(action, data=data, timeout=self.timeout, allow_redirects=True)
+
     def _test_default_credentials(self, login_url: str) -> None:
         """
         Attempt a small set of industry-known default credentials.
-        Stops immediately on first confirmed success to avoid lockout.
+        Stops immediately on first success to avoid lockout.
         """
         self._log(f"A07: Testing default credentials on {login_url}")
-        # Get baseline failed response for comparison
+        # Failed login for comparison
         try:
-            fail_resp = self.session.post(
-                login_url,
-                data={"username": "definitely_invalid_user_xyz",
-                      "password": "definitely_invalid_password_xyz"},
-                timeout=self.timeout,
-                allow_redirects=True,
-            )
+            failed = self._login_attempt(login_url, "definitely_invalid_user_xyz",
+                                         "definitely_invalid_password_xyz")
             time.sleep(self.delay)
-            fail_len = len(fail_resp.content)
-            fail_url = fail_resp.url
         except requests.RequestException:
             return
+        if self.LOGGED_IN.search(failed.text):
+            return      # even a failed login shows "log out": success is not observable
 
         for username, password in self.DEFAULT_CREDENTIALS[:8]:
             try:
-                resp = self.session.post(
-                    login_url,
-                    data={"username": username, "password": password,
-                          "email": username},
-                    timeout=self.timeout,
-                    allow_redirects=True,
-                )
+                resp = self._login_attempt(login_url, username, password)
                 time.sleep(self.delay)
             except requests.RequestException:
                 continue
 
-            # Success indicators: redirect to non-login URL OR significantly
-            # different response size (dashboard content vs error)
-            url_changed = resp.url != fail_url and "login" not in resp.url.lower()
-            size_diff   = abs(len(resp.content) - fail_len)
-            body_lower  = resp.text.lower()
-            auth_success = any(k in body_lower for k in
-                               ("dashboard", "welcome", "logout", "sign out",
-                                "my account", "profile"))
+            if resp.status_code >= 400 or re.search(
+                    r"""type\s*=\s*["']?password""", resp.text, re.I):
+                continue                                    # still the login form
+            # Proof: a log-out control that the failed login did not show. A landing
+            # page different from the failed login's is only an indicator.
+            logged_in = bool(self.LOGGED_IN.search(resp.text))
+            if not logged_in and urlparse(resp.url).path == urlparse(failed.url).path:
+                continue
 
-            if url_changed or (size_diff > 500 and auth_success):
-                self.findings.append(self._finding(
-                    title=f"Default Credentials Accepted: '{username}' / '{password}'",
-                    severity="CRITICAL",
-                    description=(
-                        f"The login endpoint '{login_url}' accepted the "
-                        f"default credential pair '{username}' / '{password}'. "
-                        f"Default credentials are the first thing attackers "
-                        f"try and provide immediate full access to the "
-                        f"application."
-                    ),
-                    evidence=(
-                        f"POST {login_url} with {username}/{password} → "
-                        f"HTTP {resp.status_code}, "
-                        f"redirected to {resp.url}"
-                    ),
-                    recommendation=(
-                        "Force all default credentials to be changed on first "
-                        "login. Remove or disable default accounts in production. "
-                        "Implement a strong password policy and MFA for all "
-                        "privileged accounts."
-                    ),
-                    owasp_id="A07:2021",
-                    cwe_id="CWE-521",
-                    url=login_url,
-                    parameter="username/password",
-                    payload=f"{username}/{password}",
-                ))
-                return  # Stop after first hit
+            finding = self._finding(
+                title=(f"Default Credentials Accepted: '{username}' / '{password}'" if logged_in
+                       else f"Possible Default Credentials: '{username}' / '{password}'"),
+                severity="CRITICAL" if logged_in else "MEDIUM",
+                description=(
+                    f"The login endpoint '{login_url}' "
+                    f"{'accepted' if logged_in else 'reacted differently to'} the "
+                    f"default credential pair '{username}' / '{password}'. "
+                    f"Default credentials are the first thing attackers "
+                    f"try and provide immediate access to the application."
+                ),
+                evidence=(
+                    f"POST {login_url} with {username}/{password} → "
+                    f"HTTP {resp.status_code}, landed on {resp.url}; "
+                    + ("log-out control present, absent after a failed login" if logged_in
+                       else f"a failed login lands on {failed.url}")
+                ),
+                recommendation=(
+                    "Force all default credentials to be changed on first "
+                    "login. Remove or disable default accounts in production. "
+                    "Implement a strong password policy and MFA for all "
+                    "privileged accounts."
+                ),
+                owasp_id="A07:2021",
+                cwe_id="CWE-521",
+                url=login_url,
+                parameter="username/password",
+                payload=f"{username}/{password}",
+            )
+            if not logged_in:
+                finding["verification_status"] = "suspected"
+                finding["verification_reason"] = (
+                    "Different landing page than a failed login; no logged-in marker seen")
+            self.findings.append(finding)
+            self.attach_response_context(finding, resp)
+            return  # Stop after first hit
 
     # ── Account Lockout ────────────────────────────────────────────────────
 
@@ -182,7 +222,7 @@ class BrokenAuthScanner(ScannerBase):
         """
         Send several failed login attempts and check whether the server
         returns a 429, 403, or lockout message after repeated failures.
-        A consistent 200 (or unchanged error) indicates no lockout policy.
+        A consistent 200 or 401 indicates no lockout policy.
         """
         self._log(f"A07: Testing account lockout policy on {login_url}")
         ATTEMPTS = 6
@@ -191,13 +231,8 @@ class BrokenAuthScanner(ScannerBase):
 
         for i in range(ATTEMPTS):
             try:
-                resp = self.session.post(
-                    login_url,
-                    data={"username": "lockout_test_user@example.com",
-                          "password": f"WrongPassword{i}!"},
-                    timeout=self.timeout,
-                    allow_redirects=True,
-                )
+                resp = self._login_attempt(login_url, "lockout_test_user@example.com",
+                                           f"WrongPassword{i}!")
                 last_status = resp.status_code
                 body_lower  = resp.text.lower()
                 time.sleep(max(self.delay, 0.3))
@@ -212,7 +247,7 @@ class BrokenAuthScanner(ScannerBase):
                 got_lockout = True
                 break
 
-        if not got_lockout and last_status == 200:
+        if not got_lockout and last_status in (200, 401):
             self.findings.append(self._finding(
                 title="No Account Lockout / Rate Limiting on Login Endpoint",
                 severity="HIGH",
@@ -238,6 +273,7 @@ class BrokenAuthScanner(ScannerBase):
                 cwe_id="CWE-307",
                 url=login_url,
             ))
+            self.attach_response_context(self.findings[-1], resp)
 
     # ── Session Token Analysis ─────────────────────────────────────────────
 
@@ -264,34 +300,73 @@ class BrokenAuthScanner(ScannerBase):
             if self.JWT_PATTERN.match(val or ""):
                 self._analyse_jwt(val, resp.url)
 
+        # Only cookies the server just issued: a value the operator passed with
+        # --cookie says nothing about how the application generates tokens.
+        for cookie in resp.cookies:
+            self._check_token_entropy(cookie.name, cookie.value or "", resp.url)
+
+    def _check_token_entropy(self, name: str, value: str, source_url: str) -> None:
+        """Flag a session-like cookie too short to be unguessable. The estimate is
+        an upper bound (length x log2 of the alphabet seen), so it never
+        overstates the weakness; the value itself is not recorded."""
+        lowered = name.lower()
+        if (not value or not self.SESSION_COOKIE.search(name)
+                or "csrf" in lowered or "xsrf" in lowered):
+            return
+        alphabet = sum(size for size, rx in ((10, r"[0-9]"), (26, r"[a-z]"),
+                                             (26, r"[A-Z]"), (4, r"[^0-9A-Za-z]"))
+                       if re.search(rx, value))
+        bits = len(value) * math.log2(alphabet)
+        if bits >= self.MIN_TOKEN_BITS:
+            return
+        self.findings.append(self._finding(
+            title=f"Weak Session Token Entropy — Cookie '{name}'",
+            severity="MEDIUM",
+            description=(
+                f"The cookie '{name}' looks like a session identifier but carries at "
+                f"most {bits:.0f} bits of entropy (minimum: {self.MIN_TOKEN_BITS}). Short "
+                f"or predictable identifiers can be guessed."
+            ),
+            evidence=f"Cookie '{name}': {len(value)} characters, at most {bits:.0f} bits",
+            recommendation=(
+                "Generate session identifiers with a cryptographically secure random "
+                "generator (128 bits or more), preferably the framework's own."
+            ),
+            owasp_id="A07:2021",
+            cwe_id="CWE-331",
+            url=source_url,
+        ))
+
     def _analyse_jwt(self, token: str, source_url: str) -> None:
-        """Check a JWT for algorithm confusion and missing claim validation."""
+        """Inspect a JWT: unsigned, signed with a common secret, or without expiry."""
         try:
             parts = token.split(".")
             if len(parts) != 3:
                 return
 
             # Decode header (no signature verification — we're just inspecting)
-            header_b64  = parts[0] + "=" * (4 - len(parts[0]) % 4)
-            payload_b64 = parts[1] + "=" * (4 - len(parts[1]) % 4)
+            header_b64  = parts[0] + "=" * (-len(parts[0]) % 4)
+            payload_b64 = parts[1] + "=" * (-len(parts[1]) % 4)
 
             header  = json.loads(base64.urlsafe_b64decode(header_b64))
             payload = json.loads(base64.urlsafe_b64decode(payload_b64))
+            if not isinstance(header, dict) or not isinstance(payload, dict):
+                return
         except Exception:
             return
 
-        alg = header.get("alg", "")
+        alg = str(header.get("alg") or "")
 
         # None algorithm attack
         if alg.lower() in ("none", "null", ""):
             self.findings.append(self._finding(
-                title="JWT 'none' Algorithm Accepted — Signature Bypass",
+                title="Unsigned JWT in Use (alg 'none')",
                 severity="CRITICAL",
                 description=(
-                    f"A JWT token with algorithm 'none' was detected at "
-                    f"'{source_url}'. If the server accepts unsigned tokens, "
+                    f"A JWT token with algorithm 'none' was observed at "
+                    f"'{source_url}'. If the server accepts it, "
                     f"any attacker can forge arbitrary claims without knowing "
-                    f"the signing secret."
+                    f"a signing secret. Acceptance was not tested."
                 ),
                 evidence=f"JWT header: {header}",
                 recommendation=(
@@ -305,11 +380,38 @@ class BrokenAuthScanner(ScannerBase):
                 url=source_url,
             ))
 
-        # HS256 with RSA key — algorithm confusion
-        if alg.upper() in ("HS256", "HS384", "HS512"):
+        # Symmetric signature: try common secrets offline
+        if alg.upper() in self._JWT_HASHES:
+            signed = f"{parts[0]}.{parts[1]}".encode()
+            for secret in self.WEAK_JWT_SECRETS:
+                digest = hmac.new(secret.encode(), signed, self._JWT_HASHES[alg.upper()]).digest()
+                expected = base64.urlsafe_b64encode(digest).rstrip(b"=").decode()
+                if hmac.compare_digest(expected.encode(), parts[2].rstrip("=").encode()):
+                    self.findings.append(self._finding(
+                        title="JWT Signed With a Common Weak Secret",
+                        severity="CRITICAL",
+                        description=(
+                            f"The {alg} signature of a JWT observed at '{source_url}' was "
+                            f"reproduced offline with a secret from a short list of common "
+                            f"values. Anyone can forge valid tokens for any user."
+                        ),
+                        evidence=(f"JWT header: {header}; signature matches a "
+                                  f"{len(secret)}-character common secret"),
+                        recommendation=(
+                            "Rotate the signing secret now, use at least 256 random bits, "
+                            "and invalidate all tokens issued with the old secret."
+                        ),
+                        owasp_id="A07:2021",
+                        cwe_id="CWE-1391",
+                        url=source_url,
+                    ))
+                    self.findings[-1]["verification_status"] = "confirmed"
+                    self.findings[-1]["verification_reason"] = (
+                        "Token signature reproduced offline with a common secret")
+                    break
             self.findings.append(self._finding(
-                title="JWT Uses Symmetric Algorithm (HS256) — Algorithm Confusion Risk",
-                severity="MEDIUM",
+                title=f"JWT Uses a Symmetric Algorithm ({alg.upper()})",
+                severity="INFORMATIONAL",
                 description=(
                     f"The JWT uses the symmetric algorithm '{alg}'. If the "
                     f"server also supports asymmetric algorithms and the "
@@ -404,3 +506,4 @@ class BrokenAuthScanner(ScannerBase):
                     cwe_id="CWE-640",
                     url=url,
                 ))
+                self.attach_response_context(self.findings[-1], resp)

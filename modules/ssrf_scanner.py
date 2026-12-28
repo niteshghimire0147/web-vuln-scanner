@@ -9,12 +9,24 @@ All probes target safe, non-destructive destinations:
 - Well-known cloud metadata endpoints (read-only)
 - IPv6 loopback
 """
+import html
+import re
+import secrets
 import time
-from typing import List
-from urllib.parse import urlparse, parse_qs, urlencode
+from typing import List, Optional
+from urllib.parse import urlparse, parse_qs, quote, urlencode
 
 import requests
 from .scanner_base import ScannerBase
+
+
+def _without_echo(body: str, probe: str) -> str:
+    """*body* with every reflection of *probe* removed."""
+    forms = {probe, html.escape(probe), quote(probe, safe=""), quote(probe),
+             probe.replace("/", "\\/")}
+    for form in sorted(forms, key=len, reverse=True):
+        body = body.replace(form, "")
+    return body
 
 
 class SSRFScanner(ScannerBase):
@@ -53,25 +65,24 @@ class SSRFScanner(ScannerBase):
         "http://0.0.0.0/",
     ]
 
-    # Response body signatures that confirm the server reached an internal resource
+    # Content only an internal resource returns. Fragments of the probe URLs
+    # themselves ("meta-data/", "computeMetadata", "iam/") are deliberately absent:
+    # a page that merely echoes its input would match them.
     SSRF_SIGNATURES = [
-        # AWS metadata
-        "ami-id", "instance-id", "local-ipv4", "security-credentials",
-        "iam/", "meta-data/",
-        # GCP metadata
-        "computeMetadata", "instance/", "project/",
-        # Azure metadata
-        "subscriptionId", "resourceGroupName",
-        # Linux internals (if loopback returns host's page)
-        "root:x:", "daemon:x:",
-        # SSH banner
-        "SSH-2.0",
-        # Common internal service responses
-        "redis_version", "rdb_version",  # Redis INFO
-        "mongod", "MongoDB",
-        # Internal error pages that differ from 404
-        "connection refused", "ECONNREFUSED",
+        ("AWS instance metadata", re.compile(
+            r"\b(?:ami-id|instance-id|local-ipv4|security-credentials)\b", re.I)),
+        ("AWS credentials", re.compile(r'"(?:SecretAccessKey|AccessKeyId)"\s*:')),
+        ("GCP metadata", re.compile(r"Missing required header.{0,12}Metadata-Flavor"
+                                    r"|^instance/\s*\n(?:.*\n)?project/", re.I | re.M)),
+        ("Azure metadata", re.compile(r'"(?:subscriptionId|resourceGroupName)"\s*:')),
+        ("passwd file", re.compile(r"\broot:[^:\s]*:0:0:")),
+        ("SSH banner", re.compile(r"\bSSH-2\.0-")),
+        ("Redis INFO", re.compile(r"\b(?:redis_version|rdb_version):")),
+        ("MongoDB HTTP notice", re.compile(r"trying to access MongoDB over HTTP", re.I)),
     ]
+    # The server tried to connect somewhere: an indicator, not internal content.
+    FETCH_ERRORS = re.compile(
+        r"connection refused|ECONNREFUSED|failed to open stream|no route to host", re.I)
 
     # Headers that SSRF probes may accept
     SSRF_HEADERS = [
@@ -113,6 +124,13 @@ class SSRFScanner(ScannerBase):
     def _probes(self) -> list:
         return self.custom_payloads if self.custom_payloads else self.SSRF_PROBES
 
+    def _internal_content(self, body: str, baseline: str) -> Optional[str]:
+        """Label of the internal-resource signature in *body* but not *baseline*."""
+        for label, pattern in self.SSRF_SIGNATURES:
+            if pattern.search(body) and not pattern.search(baseline):
+                return label
+        return None
+
     def _probe_param(self, url: str, param: str, original_value: str) -> None:
         """
         Replace a parameter value with SSRF probe URLs and check the response.
@@ -124,86 +142,55 @@ class SSRFScanner(ScannerBase):
         try:
             base_resp = self.session.get(url, timeout=self.timeout)
             base_len  = len(base_resp.content)
+            base_body = base_resp.text
             time.sleep(self.delay)
         except requests.RequestException:
             return
 
-        for probe in self._probes:
-            qs_dict[param] = [probe]
-            test_url = parsed._replace(
-                query=urlencode(qs_dict, doseq=True)
-            ).geturl()
-
+        def send(value: str):
+            qs_dict[param] = [value]
+            target = parsed._replace(query=urlencode(qs_dict, doseq=True)).geturl()
             try:
-                resp = self.session.get(test_url, timeout=self.timeout)
+                answer = self.session.get(target, timeout=self.timeout)
                 time.sleep(self.delay)
+                return target, answer
             except requests.RequestException:
+                return target, None
+
+        control = None      # answer to a harmless non-URL value, fetched when needed
+        for probe in self._probes:
+            test_url, resp = send(probe)
+            if resp is None:
                 continue
+            body = _without_echo(resp.text, probe)
 
-            body = resp.text
-
-            # Hard confirmation — known internal resource signature in body
-            for sig in self.SSRF_SIGNATURES:
-                if sig.lower() in body.lower():
-                    self.findings.append(self._finding(
-                        title=f"Server-Side Request Forgery (SSRF) — Parameter '{param}'",
-                        severity="CRITICAL",
-                        description=(
-                            f"The parameter '{param}' at '{url}' is vulnerable "
-                            f"to SSRF. Injecting '{probe}' caused the server to "
-                            f"issue an internal HTTP request and return content "
-                            f"matching the internal resource signature '{sig}'. "
-                            f"An attacker could use this to access cloud metadata "
-                            f"endpoints, internal services, or conduct port scans "
-                            f"from the server's network context."
-                        ),
-                        evidence=(
-                            f"Probe: {probe!r} → HTTP {resp.status_code}, "
-                            f"signature '{sig}' found in {len(body)}-byte response"
-                        ),
-                        recommendation=(
-                            "Validate all user-supplied URLs against a strict "
-                            "allowlist of permitted schemes and hosts. Block "
-                            "requests to RFC-1918 / loopback / link-local "
-                            "addresses at the network layer. Use a dedicated "
-                            "egress proxy that enforces allowlisting. On cloud "
-                            "platforms, require IMDSv2 (AWS) or equivalent."
-                        ),
-                        owasp_id="A10:2021",
-                        cwe_id="CWE-918",
-                        url=test_url,
-                        parameter=param,
-                        payload=probe,
-                    ))
-                    return
-
-            # Soft signal — response size differs significantly from baseline
-            diff = abs(len(resp.content) - base_len)
-            if (resp.status_code not in (400, 404, 500)
-                    and diff > 200
-                    and resp.status_code < 400
-                    and "cloud" not in probe  # Already covered above
-               ):
+            # Hard confirmation — content only an internal resource returns
+            sig = self._internal_content(body, base_body)
+            if sig:
                 self.findings.append(self._finding(
-                    title=f"Potential SSRF — Anomalous Response for Parameter '{param}'",
-                    severity="MEDIUM",
+                    title=f"Server-Side Request Forgery (SSRF) — Parameter '{param}'",
+                    severity="CRITICAL",
                     description=(
-                        f"Injecting the internal URL '{probe}' into parameter "
-                        f"'{param}' produced an anomalous HTTP {resp.status_code} "
-                        f"response ({len(resp.content)} bytes vs baseline "
-                        f"{base_len} bytes). This may indicate the server is "
-                        f"fetching the supplied URL, though no internal content "
-                        f"signature was confirmed."
+                        f"The parameter '{param}' at '{url}' is vulnerable "
+                        f"to SSRF. Injecting '{probe}' caused the server to "
+                        f"issue an internal HTTP request and return content "
+                        f"that only an internal resource returns ({sig}). "
+                        f"An attacker could use this to access cloud metadata "
+                        f"endpoints, internal services, or conduct port scans "
+                        f"from the server's network context."
                     ),
                     evidence=(
                         f"Probe: {probe!r} → HTTP {resp.status_code}, "
-                        f"size delta: {diff} bytes"
+                        f"{sig} found in {len(resp.text)}-byte response "
+                        f"(reflected input ignored, absent from baseline)"
                     ),
                     recommendation=(
-                        "Validate and allowlist permitted URL destinations. "
-                        "Resolve DNS before validation and block private/reserved "
-                        "IP ranges. Disable HTTP redirects when fetching "
-                        "user-supplied URLs."
+                        "Validate all user-supplied URLs against a strict "
+                        "allowlist of permitted schemes and hosts. Block "
+                        "requests to RFC-1918 / loopback / link-local "
+                        "addresses at the network layer. Use a dedicated "
+                        "egress proxy that enforces allowlisting. On cloud "
+                        "platforms, require IMDSv2 (AWS) or equivalent."
                     ),
                     owasp_id="A10:2021",
                     cwe_id="CWE-918",
@@ -211,15 +198,64 @@ class SSRFScanner(ScannerBase):
                     parameter=param,
                     payload=probe,
                 ))
-                break
+                self.attach_response_context(self.findings[-1], resp)
+                return
+
+            # Soft signals — the server reports a failed connection, or the response
+            # differs from both the baseline and a harmless non-URL value.
+            fetch_error = bool(self.FETCH_ERRORS.search(body)
+                               and not self.FETCH_ERRORS.search(base_body))
+            diff = abs(len(resp.content) - base_len)
+            if not fetch_error and (resp.status_code >= 400 or diff <= 200):
+                continue
+            if control is None:
+                _, control = send(f"awptf{secrets.token_hex(4)}")
+                if control is None:
+                    return
+            if fetch_error:
+                if self.FETCH_ERRORS.search(control.text):
+                    continue            # any value makes the page report this error
+            elif abs(len(body) - len(control.text)) <= 200:
+                continue                # any unexpected value changes the page this way
+
+            self.findings.append(self._finding(
+                title=f"Potential SSRF — Anomalous Response for Parameter '{param}'",
+                severity="MEDIUM",
+                description=(
+                    f"Injecting the internal URL '{probe}' into parameter "
+                    f"'{param}' produced an anomalous HTTP {resp.status_code} "
+                    f"response ({len(resp.content)} bytes vs baseline "
+                    f"{base_len} bytes) that a harmless non-URL value does not. "
+                    f"This may indicate the server is fetching the supplied URL, "
+                    f"though no internal content signature was confirmed."
+                ),
+                evidence=(
+                    f"Probe: {probe!r} → HTTP {resp.status_code}, "
+                    f"size delta: {diff} bytes"
+                    + ("; server reported a failed connection" if fetch_error else "")
+                ),
+                recommendation=(
+                    "Validate and allowlist permitted URL destinations. "
+                    "Resolve DNS before validation and block private/reserved "
+                    "IP ranges. Disable HTTP redirects when fetching "
+                    "user-supplied URLs."
+                ),
+                owasp_id="A10:2021",
+                cwe_id="CWE-918",
+                url=test_url,
+                parameter=param,
+                payload=probe,
+            ))
+            self.attach_response_context(self.findings[-1], resp)
+            break
 
     def _check_header_ssrf(self) -> None:
         """
         Test whether server-side logic uses proxy/IP headers to trigger
-        back-end requests (Host header injection vector for SSRF).
+        back-end requests (header injection vector for SSRF).
         """
         try:
-            self.session.get(self.target, timeout=self.timeout)
+            baseline = self.session.get(self.target, timeout=self.timeout).text
             time.sleep(self.delay)
         except requests.RequestException:
             return
@@ -235,26 +271,27 @@ class SSRFScanner(ScannerBase):
             except requests.RequestException:
                 continue
 
-            for sig in self.SSRF_SIGNATURES:
-                if sig.lower() in resp.text.lower():
-                    self.findings.append(self._finding(
-                        title=f"SSRF via Header Injection ('{header}')",
-                        severity="CRITICAL",
-                        description=(
-                            f"Sending the header '{header}: 169.254.169.254' "
-                            f"caused the server to issue a request to the cloud "
-                            f"metadata endpoint. The application appears to use "
-                            f"this header to construct back-end request targets "
-                            f"without validation."
-                        ),
-                        evidence=f"Header: {header}: 169.254.169.254 → sig '{sig}' in response",
-                        recommendation=(
-                            "Do not use client-supplied proxy/IP headers to "
-                            "construct back-end HTTP requests. If these headers "
-                            "are needed for IP attribution, validate values "
-                            "against a trusted reverse-proxy allowlist."
-                        ),
-                        owasp_id="A10:2021",
-                        cwe_id="CWE-918",
-                    ))
-                    break
+            sig = self._internal_content(resp.text, baseline)
+            if sig:
+                self.findings.append(self._finding(
+                    title=f"SSRF via Header Injection ('{header}')",
+                    severity="CRITICAL",
+                    description=(
+                        f"Sending the header '{header}: 169.254.169.254' "
+                        f"caused the server to issue a request to the cloud "
+                        f"metadata endpoint. The application appears to use "
+                        f"this header to construct back-end request targets "
+                        f"without validation."
+                    ),
+                    evidence=(f"Header: {header}: 169.254.169.254 → {sig} in response "
+                              f"(absent from baseline)"),
+                    recommendation=(
+                        "Do not use client-supplied proxy/IP headers to "
+                        "construct back-end HTTP requests. If these headers "
+                        "are needed for IP attribution, validate values "
+                        "against a trusted reverse-proxy allowlist."
+                    ),
+                    owasp_id="A10:2021",
+                    cwe_id="CWE-918",
+                ))
+                self.attach_response_context(self.findings[-1], resp)

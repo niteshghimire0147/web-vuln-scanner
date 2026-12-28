@@ -5,14 +5,13 @@ Tests for:
 - Insecure Direct Object Reference (IDOR) via ID parameter fuzzing
 - Path traversal / directory traversal (CWE-22)
 - Forced browsing to admin/restricted areas
-- Missing authorization headers on sensitive endpoints
-- HTTP method override abuse (VERB tampering)
+- HTTP method-override headers that bypass a 403/405 (verb tampering)
 """
 import hashlib
 import re
 import time
 from typing import List
-from urllib.parse import urlparse, urlencode, parse_qs, urljoin
+from urllib.parse import urlparse, urlencode, parse_qs, quote, urljoin
 
 import requests
 from .scanner_base import ScannerBase
@@ -20,6 +19,16 @@ from .scanner_base import ScannerBase
 
 def _body_hash(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8", errors="replace")).hexdigest()
+
+
+# Long opaque strings (CSRF tokens, nonces, request ids) change on every request.
+_VOLATILE = re.compile(r"[A-Za-z0-9+/_=-]{20,}")
+
+
+def _stable(body: str, object_id: str = "") -> str:
+    """*body* without per-request tokens and without the echoed object id."""
+    text = _VOLATILE.sub("", body)
+    return re.sub(rf"\b{re.escape(object_id)}\b", "", text) if object_id else text
 
 
 class BrokenAccessControlScanner(ScannerBase):
@@ -76,29 +85,33 @@ class BrokenAccessControlScanner(ScannerBase):
         "/windows/system32/drivers/etc/hosts",
     ]
 
-    # Signatures indicating successful traversal
+    # What the *content* of each requested file looks like. Bare words such as
+    # "localhost" or "HTTP_HOST" occur in ordinary pages (documentation, phpinfo)
+    # and used to turn them into CRITICAL findings. Labels, not matched text, go
+    # into the evidence so a password hash from /etc/shadow is never copied there.
     TRAVERSAL_SIGNATURES = [
-        "root:x:",          # /etc/passwd
-        "daemon:x:",
-        "[extensions]",     # win hosts
-        "localhost",
-        "DOCUMENT_ROOT",    # /proc/self/environ
-        "HTTP_HOST",
+        ("passwd/shadow entry for root", re.compile(r"\broot:[^:\s]*:\d+:\d*:")),
+        ("passwd/shadow entry for daemon", re.compile(r"\bdaemon:[^:\s]*:\d+:\d*:")),
+        ("hosts file entry", re.compile(r"^\s*#?\s*127\.0\.0\.1[ \t]+localhost\b", re.M)),
+        ("process environment block", re.compile(
+            r"(?:^|\x00)(?:DOCUMENT_ROOT|HTTP_HOST|HTTP_USER_AGENT|PATH)=[^\x00]*\x00")),
     ]
 
     # Parameters typically used to reference files or IDs
     FILE_PARAMS = ["file", "path", "page", "include", "doc", "document",
                    "load", "template", "view", "name", "filename", "dir"]
-    ID_PARAMS   = ["id", "user_id", "userId", "uid", "account", "record",
+    ID_PARAMS   = ["id", "user_id", "userid", "uid", "account", "record",
                    "object", "item", "pid", "cid", "eid", "order_id"]
 
     # ── HTTP Method Override Headers ───────────────────────────────────────
+    # Only safe (read-only) methods: a server that honours the header must not be
+    # made to delete or change anything.
     METHOD_OVERRIDE_HEADERS = [
-        {"X-HTTP-Method-Override": "DELETE"},
-        {"X-HTTP-Method-Override": "PUT"},
-        {"X-Method-Override":      "DELETE"},
-        {"_method":                "DELETE"},
+        {"X-HTTP-Method-Override": "OPTIONS"},
+        {"X-HTTP-Method":          "OPTIONS"},
+        {"X-Method-Override":      "OPTIONS"},
     ]
+    MAX_VERB_TESTS = 5      # restricted paths tested for a method-override bypass
 
     def scan(self) -> List[dict]:
         """
@@ -162,6 +175,7 @@ class BrokenAccessControlScanner(ScannerBase):
         # Fingerprint the site's 404/catch-all page first so we can skip
         # SPAs that return HTTP 200 for every unknown route.
         baseline_hash, baseline_size = self._baseline_fingerprint()
+        verb_tests = 0
 
         for path in self.ADMIN_PATHS:
             url = urljoin(self.target.rstrip("/") + "/", path.lstrip("/"))
@@ -172,6 +186,9 @@ class BrokenAccessControlScanner(ScannerBase):
             except requests.RequestException:
                 continue
 
+            if resp.status_code in (403, 405) and verb_tests < self.MAX_VERB_TESTS:
+                verb_tests += 1
+                self._check_verb_tampering(url)
             if resp.status_code != 200:
                 continue
 
@@ -214,79 +231,91 @@ class BrokenAccessControlScanner(ScannerBase):
                 cwe_id="CWE-284",
                 url=url,
             ))
+            self.attach_response_context(self.findings[-1], resp)
 
     # ── IDOR ──────────────────────────────────────────────────────────────
 
+    _MISSING_ID = 2147480001        # an object ID that should not exist
+
     def _check_idor(self, url: str, param: str, original_value: str) -> None:
         """
-        Enumerate adjacent object IDs and compare response sizes.
-        A significant size difference with a non-404 response suggests IDOR.
+        Request neighbouring object IDs and compare the responses.
+
+        A different object of a similar size suggests that ownership is not
+        checked. A page that answers every ID with the same content (it ignores
+        the parameter) or with its "not found" page is not evidence.
         """
         try:
             orig_id  = int(original_value)
         except ValueError:
             return
 
-        try:
-            base_resp = self.session.get(url, timeout=self.timeout)
-            time.sleep(self.delay)
-        except requests.RequestException:
-            return
-
-        if base_resp.status_code == 404:
-            return
-
-        base_len = len(base_resp.content)
-
-        for delta in (1, -1, orig_id + 100, 0):
-            if delta == orig_id:
-                continue
-            test_url = re.sub(
-                rf"([?&]{re.escape(param)}=)\d+",
-                lambda m: m.group(1) + str(delta),
-                url
-            )
+        def fetch(object_id: int):
+            test_url = re.sub(rf"([?&]{re.escape(param)}=)\d+",
+                              lambda m: m.group(1) + str(object_id), url)
             try:
-                test_resp = self.session.get(test_url, timeout=self.timeout)
+                resp = self.session.get(test_url, timeout=self.timeout)
                 time.sleep(self.delay)
+                return test_url, resp
             except requests.RequestException:
-                continue
+                return test_url, None
 
-            if test_resp.status_code in (200, 201) and len(test_resp.content) > 100:
-                diff = abs(len(test_resp.content) - base_len)
-                # If other IDs return similar-sized valid responses, flag as
-                # potential IDOR — the application is not enforcing ownership
-                if diff < base_len * 0.5:
-                    self.findings.append(self._finding(
-                        title=f"Potential IDOR on Parameter '{param}'",
-                        severity="HIGH",
-                        description=(
-                            f"The parameter '{param}' in '{url}' appears to "
-                            f"accept arbitrary object IDs. Modifying the value "
-                            f"from '{orig_id}' to '{delta}' returned HTTP "
-                            f"{test_resp.status_code} with a similarly sized "
-                            f"response, suggesting the server is not enforcing "
-                            f"object-level ownership checks."
-                        ),
-                        evidence=(
-                            f"Original ID={orig_id} → {base_len}B; "
-                            f"Test ID={delta} → {len(test_resp.content)}B "
-                            f"(HTTP {test_resp.status_code})"
-                        ),
-                        recommendation=(
-                            "Implement server-side authorization on every "
-                            "object lookup: verify that the authenticated user "
-                            "owns or has explicit permission to access the "
-                            "requested resource. Use indirect reference maps "
-                            "or UUIDs instead of sequential integers."
-                        ),
-                        owasp_id="A01:2021",
-                        cwe_id="CWE-639",
-                        url=test_url,
-                        parameter=param,
-                        payload=str(delta),
-                    ))
-                    break  # One finding per parameter
+        _, base_resp = fetch(orig_id)
+        if base_resp is None or base_resp.status_code not in (200, 201):
+            return
+        base_len  = len(base_resp.content)
+        base_body = _stable(base_resp.text, str(orig_id))
+        missing_body = None         # page for an ID that cannot exist, fetched once
+
+        for test_id in (orig_id + 1, orig_id - 1, orig_id + 100):
+            if test_id < 0:
+                continue
+            test_url, test_resp = fetch(test_id)
+            if (test_resp is None or test_resp.status_code not in (200, 201)
+                    or len(test_resp.content) <= 100):
+                continue
+            body = _stable(test_resp.text, str(test_id))
+            if body == base_body:
+                continue                            # parameter has no effect
+            if abs(len(test_resp.content) - base_len) >= base_len * 0.5:
+                continue
+            if missing_body is None:
+                _, missing = fetch(self._MISSING_ID)
+                missing_body = (_stable(missing.text, str(self._MISSING_ID))
+                                if missing is not None else "")
+            if body == missing_body:
+                continue                            # "no such object" page
+
+            self.findings.append(self._finding(
+                title=f"Potential IDOR on Parameter '{param}'",
+                severity="HIGH",
+                description=(
+                    f"Changing '{param}' in '{url}' from {orig_id} to {test_id} "
+                    f"returned a different object (HTTP {test_resp.status_code}) of a "
+                    f"similar size. If the object belongs to another user, the server "
+                    f"is not enforcing object-level ownership. Confirm manually: "
+                    f"public objects behave the same way."
+                ),
+                evidence=(
+                    f"Original ID={orig_id} → {base_len}B; "
+                    f"Test ID={test_id} → {len(test_resp.content)}B "
+                    f"(HTTP {test_resp.status_code}), content differs"
+                ),
+                recommendation=(
+                    "Implement server-side authorization on every "
+                    "object lookup: verify that the authenticated user "
+                    "owns or has explicit permission to access the "
+                    "requested resource. Use indirect reference maps "
+                    "or UUIDs instead of sequential integers."
+                ),
+                owasp_id="A01:2021",
+                cwe_id="CWE-639",
+                url=test_url,
+                parameter=param,
+                payload=str(test_id),
+            ))
+            self.attach_response_context(self.findings[-1], test_resp)
+            break  # One finding per parameter
 
     # ── Path Traversal ────────────────────────────────────────────────────
 
@@ -303,18 +332,30 @@ class BrokenAccessControlScanner(ScannerBase):
         parsed    = urlparse(url)
         qs_dict   = parse_qs(parsed.query)
 
+        try:
+            baseline = self.session.get(url, timeout=self.timeout).text
+            time.sleep(self.delay)
+        except requests.RequestException:
+            return
+        # A signature the unmodified page already shows is not a result.
+        signatures = [(label, rx) for label, rx in self.TRAVERSAL_SIGNATURES
+                      if not rx.search(baseline)]
+        other = urlencode({k: v for k, v in qs_dict.items() if k != param}, doseq=True)
+
         for payload in self.PATH_TRAVERSAL_PAYLOADS:
-            qs_dict[param] = [payload]
-            test_url = parsed._replace(query=urlencode(qs_dict, doseq=True)).geturl()
+            # Payloads that are already percent-encoded are sent as written;
+            # encoding them again would test a different, useless string.
+            value = payload if "%" in payload else quote(payload, safe="")
+            query = "&".join(p for p in (other, f"{quote(param, safe='')}={value}") if p)
+            test_url = parsed._replace(query=query).geturl()
             try:
                 resp = self.session.get(test_url, timeout=self.timeout)
                 time.sleep(self.delay)
             except requests.RequestException:
                 continue
 
-            body = resp.text.lower()
-            for sig in self.TRAVERSAL_SIGNATURES:
-                if sig.lower() in body:
+            for sig, pattern in signatures:
+                if pattern.search(resp.text):
                     self.findings.append(self._finding(
                         title="Path Traversal (Directory Traversal) Detected",
                         severity="CRITICAL",
@@ -322,10 +363,11 @@ class BrokenAccessControlScanner(ScannerBase):
                             f"The parameter '{param}' at '{url}' is vulnerable "
                             f"to path traversal. Injecting the payload "
                             f"'{payload}' caused the application to read a "
-                            f"sensitive system file (signature '{sig}' found "
+                            f"sensitive system file ({sig} found "
                             f"in response)."
                         ),
-                        evidence=f"Payload: {payload!r} → signature '{sig}' in response",
+                        evidence=(f"Payload: {payload!r} → {sig} in response "
+                                  "(absent from the unmodified page)"),
                         recommendation=(
                             "Never construct file system paths directly from "
                             "user-supplied input. Resolve the canonical path "
@@ -339,6 +381,7 @@ class BrokenAccessControlScanner(ScannerBase):
                         parameter=param,
                         payload=payload,
                     ))
+                    self.attach_response_context(self.findings[-1], resp)
                     return  # One finding per param
 
     # ── HTTP Verb Tampering ───────────────────────────────────────────────
@@ -391,4 +434,5 @@ class BrokenAccessControlScanner(ScannerBase):
                     cwe_id="CWE-284",
                     url=url,
                 ))
+                self.attach_response_context(self.findings[-1], resp)
                 break

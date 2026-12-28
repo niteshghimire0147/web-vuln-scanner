@@ -5,6 +5,7 @@ Checks for exposed sensitive files, debug endpoints, and verbose error messages.
 """
 import hashlib
 import re
+import secrets
 import requests
 from .scanner_base import ScannerBase
 
@@ -36,8 +37,8 @@ SENSITIVE_PATHS = [
     ("/server-status", "Apache server status page", "MEDIUM"),
     ("/server-info", "Apache server info page", "MEDIUM"),
     ("/.DS_Store", "macOS directory metadata", "LOW"),
-    ("/robots.txt", "Robots.txt (may reveal hidden paths)", "INFORMATIONAL"),
-    ("/sitemap.xml", "Sitemap (reveals content structure)", "INFORMATIONAL"),
+    # robots.txt / sitemap.xml are public by design and are not "sensitive
+    # files"; robots.txt is examined separately by _check_robots().
     # Debug/error endpoints
     ("/debug", "Debug endpoint", "MEDIUM"),
     ("/console", "Debug console", "HIGH"),
@@ -58,6 +59,9 @@ _CONTENT_VALIDATORS = {
     "/phpinfo.php":       re.compile(r"PHP Version", re.IGNORECASE),
     "/wp-config.php":     re.compile(r"DB_NAME|DB_PASSWORD", re.IGNORECASE),
     "/settings.py":       re.compile(r"SECRET_KEY|DATABASES", re.IGNORECASE),
+    "/server-status":     re.compile(r"Apache Server Status", re.IGNORECASE),
+    "/server-info":       re.compile(r"Apache Server Information", re.IGNORECASE),
+    "/console":           re.compile(r"Werkzeug|Interactive Console|H2 Console", re.IGNORECASE),
     "/actuator/env":      re.compile(r'"activeProfiles"|"propertySources"', re.IGNORECASE),
 }
 
@@ -65,6 +69,31 @@ _BINARY_CONTENT_TYPES = {
     "/backup.zip":    ("application/zip", "application/octet-stream", "application/x-zip"),
     "/backup.tar.gz": ("application/gzip", "application/x-gzip", "application/octet-stream"),
 }
+
+
+# Verbose-error signatures. Each must match the *format* the runtime prints,
+# not a bare word: "Warning: " alone matched ordinary UI text such as
+# "Warning: You cannot undo this action".
+_PHP_LOCATION = r"\s+in\s+(?:<b>)?[^<\s]+\.php(?:</b>)?\s+on\s+line\s+(?:<b>)?\d+"
+_ERROR_SIGNATURES = [
+    (re.compile(r"Traceback \(most recent call last\)"), "Python stack trace", "MEDIUM"),
+    (re.compile(r"at sun\.reflect\."), "Java stack trace", "MEDIUM"),
+    (re.compile(r"System\.(?:[A-Za-z]+\.)*[A-Za-z]*Exception"), ".NET exception", "MEDIUM"),
+    (re.compile(r"(?:Fatal|Parse) error(?:</b>)?:[^\n]{0,500}?" + _PHP_LOCATION, re.I),
+     "PHP fatal error", "MEDIUM"),
+    (re.compile(r"(?:Warning|Notice|Deprecated)(?:</b>)?:[^\n]{0,500}?" + _PHP_LOCATION, re.I),
+     "PHP warning", "LOW"),
+    (re.compile(r"\bmysqli?_[a-z_]+\(\)|supplied argument is not a valid MySQL", re.I),
+     "MySQL function name in error", "HIGH"),
+    (re.compile(r"\bORA-\d{5}\b"), "Oracle error code", "HIGH"),
+]
+
+# Disallow entries in robots.txt worth pointing out (admin areas, hooks, ...).
+_ROBOTS_INTERESTING = re.compile(
+    r"admin|backup|private|internal|config|debug|staging|secret|webhook|"
+    r"notif|\.git|phpmyadmin|cpanel|console|dashboard|seller|manage|api",
+    re.I,
+)
 
 
 def _body_hash(text: str) -> str:
@@ -91,6 +120,7 @@ class InfoDisclosureScanner(ScannerBase):
             url = self.target + path
             try:
                 resp = self.session.get(url, timeout=self.timeout, allow_redirects=False)
+                self._pause()
 
                 if resp.status_code == 200:
                     body = resp.text
@@ -123,10 +153,19 @@ class InfoDisclosureScanner(ScannerBase):
                         url=url,
                         cwe_id="CWE-538",
                     ))
+                    self.attach_response_context(self.findings[-1], resp)
 
                 elif resp.status_code == 403:
                     # Exists but forbidden — lower severity, only flag HIGH+ paths
                     if severity in ("CRITICAL", "HIGH"):
+                        canary_url, canary_status = self._sibling_canary(path)
+                        if canary_status == 403:
+                            # A blanket deny rule (e.g. all *.zip, all of /.git/)
+                            # also forbids a random sibling: 403 proves nothing.
+                            self._log(f"Skipped (blanket 403, sibling {canary_url}): {path}")
+                            continue
+                        canary_note = (f"; random sibling {canary_url} → HTTP {canary_status}"
+                                       if canary_status is not None else "")
                         self.findings.append(self._finding(
                             title=f"Sensitive Path Exists (Access Restricted): {path}",
                             severity="LOW",
@@ -134,16 +173,18 @@ class InfoDisclosureScanner(ScannerBase):
                                 f"{description} exists at {url} but access is restricted (HTTP 403). "
                                 f"Confirm it contains no sensitive data and access controls are correct."
                             ),
-                            evidence=f"GET {url} → HTTP 403 Forbidden",
+                            evidence=f"GET {url} → HTTP 403 Forbidden{canary_note}",
                             recommendation=f"Verify {path} is not accessible and contains no sensitive data.",
                             owasp_id="A05:2021",
                             url=url,
                             cwe_id="CWE-538",
                         ))
+                        self.attach_response_context(self.findings[-1], resp)
 
             except requests.RequestException:
                 continue
 
+        self._check_robots()
         self._check_verbose_errors()
         return self.findings
 
@@ -158,9 +199,72 @@ class InfoDisclosureScanner(ScannerBase):
         probe_url = f"{self.target}/this-path-does-not-exist-8f3a2b1c"
         try:
             resp = self.session.get(probe_url, timeout=self.timeout, allow_redirects=True)
+            self._pause()
             return _body_hash(resp.text), len(resp.text)
         except requests.RequestException:
             return "", 0
+
+    def _sibling_canary(self, path: str) -> tuple:
+        """
+        Request a random file shaped like *path* (same directory, same leading
+        dot, same extension) and return ``(url, status)``; status is ``None``
+        if the request failed. Results are cached per shape, so one deny-rule
+        check covers e.g. both /db.sql and /database.sql.
+        """
+        cache = self.__dict__.setdefault("_canary_cache", {})
+        directory, _, name = path.rpartition("/")
+        dot = "." if name.startswith(".") else ""
+        stem = name[len(dot):]
+        ext = stem[stem.index("."):] if "." in stem else ""
+        key = (directory, dot, ext)
+        if key not in cache:
+            url = f"{self.target}{directory}/{dot}awptf{secrets.token_hex(5)}{ext}"
+            try:
+                status = self.session.get(url, timeout=self.timeout,
+                                          allow_redirects=False).status_code
+                self._pause()
+            except requests.RequestException:
+                status = None
+            cache[key] = (url, status)
+        return cache[key]
+
+    def _check_robots(self):
+        """
+        robots.txt is public by design. Report it (informational) only when
+        its Disallow rules name paths that look sensitive, since that hands
+        an attacker a list of areas to look at.
+        """
+        url = self.target + "/robots.txt"
+        try:
+            resp = self.session.get(url, timeout=self.timeout, allow_redirects=False)
+            self._pause()
+        except requests.RequestException:
+            return
+        if resp.status_code != 200 or "html" in resp.headers.get("Content-Type", "").lower():
+            return
+        disallowed = re.findall(r"^\s*Disallow:\s*(\S+)", resp.text, re.I | re.M)
+        interesting = sorted({p for p in disallowed if _ROBOTS_INTERESTING.search(p)})
+        if not interesting:
+            return
+        shown = ", ".join(interesting[:15])
+        self.findings.append(self._finding(
+            title="robots.txt Lists Sensitive-Looking Paths",
+            severity="INFORMATIONAL",
+            description=(
+                "robots.txt is public by design, but its Disallow rules name areas "
+                f"that look administrative or internal: {shown}. Disallow does not "
+                "restrict access; it only tells crawlers to skip these paths."
+            ),
+            evidence=f"GET {url} → HTTP 200; Disallow: {shown}",
+            recommendation=(
+                "Make sure every listed path enforces authentication on its own. "
+                "Don't rely on robots.txt to hide anything."
+            ),
+            owasp_id="A05:2021",
+            url=url,
+            cwe_id="CWE-200",
+        ))
+        self.attach_response_context(self.findings[-1], resp)
 
     def _matches_baseline(self, body: str, baseline_hash: str, baseline_size: int) -> bool:
         """Return True if this response is effectively the same as the baseline 404 page."""
@@ -193,8 +297,8 @@ class InfoDisclosureScanner(ScannerBase):
 
         # Generic fallback: reject if the body looks like an HTML page
         # (catches SPA redirects to index.html for paths without a validator)
-        body_lower = body.lstrip()
-        if body_lower.startswith("<!DOCTYPE") or body_lower.startswith("<html"):
+        body_lower = body.lstrip().lower()
+        if body_lower.startswith("<!doctype") or body_lower.startswith("<html"):
             # Allow phpinfo (is HTML but validated above), reject everything else
             return False
 
@@ -207,21 +311,14 @@ class InfoDisclosureScanner(ScannerBase):
             self.target + "/%00",
             self.target + "/nonexistent-page-xyz123",
         ]
-        error_signatures = [
-            ("Traceback (most recent call last)", "Python stack trace", "MEDIUM"),
-            ("at sun.reflect.", "Java stack trace", "MEDIUM"),
-            ("System.Exception", ".NET exception", "MEDIUM"),
-            ("Fatal error:", "PHP fatal error", "MEDIUM"),
-            ("Warning: ", "PHP warning", "LOW"),
-            ("mysql_", "MySQL function name in error", "HIGH"),
-            ("ORA-", "Oracle error code", "HIGH"),
-        ]
-
         for url in test_urls:
             try:
                 resp = self.session.get(url, timeout=self.timeout)
-                for sig, desc, severity in error_signatures:
-                    if sig in resp.text:
+                self._pause()
+                for pattern, desc, severity in _ERROR_SIGNATURES:
+                    match = pattern.search(resp.text)
+                    if match:
+                        sig = match.group(0)[:120]
                         self.findings.append(self._finding(
                             title=f"Verbose Error Message: {desc}",
                             severity=severity,
@@ -238,6 +335,7 @@ class InfoDisclosureScanner(ScannerBase):
                             url=url,
                             cwe_id="CWE-209",
                         ))
+                        self.attach_response_context(self.findings[-1], resp)
                         break
             except requests.RequestException:
                 continue

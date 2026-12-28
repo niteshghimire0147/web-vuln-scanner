@@ -13,10 +13,16 @@ Tests for:
 import re
 import time
 from typing import List
-from urllib.parse import urlparse
+from urllib.parse import unquote_plus, urlparse
 
 import requests
 from .scanner_base import ScannerBase
+
+# CSRF tokens that frameworks deliberately expose to JavaScript
+# (double-submit pattern). Lower-case cookie names.
+_CSRF_COOKIE_NAMES = frozenset({
+    "xsrf-token", "csrf-token", "csrftoken", "_csrf", "csrf_token", "x-csrf-token",
+})
 
 
 class CryptographicFailuresScanner(ScannerBase):
@@ -143,16 +149,14 @@ class CryptographicFailuresScanner(ScannerBase):
         for pattern, label in self.SECRET_PATTERNS:
             match = re.search(pattern, resp.text)
             if match:
-                # Redact the actual value in evidence
-                evidence_snippet = resp.text[
-                    max(0, match.start() - 20): match.end() + 20
-                ]
-                # Mask the captured credential group
-                evidence_safe = re.sub(
-                    pattern,
-                    lambda m: m.group(0)[:10] + "****REDACTED****",
-                    evidence_snippet,
-                )
+                # Evidence shows where the match is and never any part of the value.
+                # For key material nothing after the header line is kept.
+                before = resp.text[max(0, match.start() - 20): match.start()]
+                if label == "Private Key Material":
+                    evidence_safe = f"{before}{match.group(0)}-----<redacted>"
+                else:
+                    name = resp.text[match.start(): match.start(match.lastindex)]
+                    evidence_safe = f"{before}{name}<redacted>"
                 self.findings.append(self._finding(
                     title=f"Potential {label} Exposed in HTTP Response",
                     severity="CRITICAL",
@@ -173,6 +177,14 @@ class CryptographicFailuresScanner(ScannerBase):
                     owasp_id="A02:2021",
                     cwe_id="CWE-312",
                 ))
+                # A pattern match is not proof that the value is a live secret
+                # (form hints and placeholders match too).
+                self.findings[-1]["verification_status"] = (
+                    "confirmed" if label == "Private Key Material" else "suspected")
+                self.findings[-1]["verification_reason"] = (
+                    "Private key header observed in response"
+                    if label == "Private Key Material" else
+                    "Credential-shaped text in the response; value not validated")
 
     # ── Cookie Flags ──────────────────────────────────────────────────────
 
@@ -200,16 +212,29 @@ class CryptographicFailuresScanner(ScannerBase):
         for cookie_str in raw_headers:
             cookie_lower = cookie_str.lower()
             cookie_name  = cookie_str.split("=")[0].strip()
+            # Evidence keeps the cookie's name and attributes but never its value:
+            # a session cookie value in a shared report is a usable credential.
+            attr_text = cookie_str.split(";", 1)[1].strip() if ";" in cookie_str else ""
+            masked = f"{cookie_name}=<redacted>" + (f"; {attr_text}" if attr_text else "")
 
-            issues = []
-            if "secure" not in cookie_lower:
-                issues.append("missing 'Secure' flag (cookie transmitted over HTTP)")
-            if "httponly" not in cookie_lower:
-                issues.append("missing 'HttpOnly' flag (accessible via JavaScript)")
-            if "samesite" not in cookie_lower:
-                issues.append("missing 'SameSite' attribute (CSRF risk)")
+            # Only inspect the attributes (after the first ';'), so a cookie
+            # whose *name or value* contains "secure" is not mistaken for a flag.
+            attrs = [a.strip() for a in cookie_lower.split(";")[1:]]
+            attr_names = {a.split("=")[0].strip() for a in attrs}
 
-            for issue in issues:
+            issues = []  # (description, CWE)
+            if "secure" not in attr_names:
+                issues.append(("missing 'Secure' flag (cookie transmitted over HTTP)", "CWE-614"))
+            # Double-submit CSRF cookies (Laravel/Angular XSRF-TOKEN, Django
+            # csrftoken, ...) must be readable by JavaScript to work; HttpOnly
+            # is intentionally absent and does not protect a session.
+            if ("httponly" not in attr_names
+                    and cookie_name.lower() not in _CSRF_COOKIE_NAMES):
+                issues.append(("missing 'HttpOnly' flag (accessible via JavaScript)", "CWE-1004"))
+            if "samesite" not in attr_names:
+                issues.append(("missing 'SameSite' attribute (CSRF risk)", "CWE-1275"))
+
+            for issue, cwe in issues:
                 self.findings.append(self._finding(
                     title=f"Insecure Cookie: {issue.split('(')[0].strip().title()} — '{cookie_name}'",
                     severity="MEDIUM",
@@ -219,7 +244,7 @@ class CryptographicFailuresScanner(ScannerBase):
                         f"network interception, cross-site scripting, or "
                         f"cross-site request forgery."
                     ),
-                    evidence=f"Set-Cookie: {cookie_str[:120]}",
+                    evidence=f"Set-Cookie: {masked[:160]}",
                     recommendation=(
                         "Set the Secure flag on all cookies to prevent "
                         "transmission over HTTP. Set HttpOnly to prevent "
@@ -228,7 +253,7 @@ class CryptographicFailuresScanner(ScannerBase):
                         "Set-Cookie: session=abc; Secure; HttpOnly; SameSite=Strict"
                     ),
                     owasp_id="A02:2021",
-                    cwe_id="CWE-614",
+                    cwe_id=cwe,
                 ))
 
     # ── HSTS ─────────────────────────────────────────────────────────────
@@ -248,7 +273,8 @@ class CryptographicFailuresScanner(ScannerBase):
         hsts = resp.headers.get("Strict-Transport-Security", "")
         if not hsts:
             self.findings.append(self._finding(
-                title="Missing HTTP Strict-Transport-Security (HSTS) Header",
+                # Same title as header_auditor so the two reports merge.
+                title="Missing Security Header: Strict-Transport-Security",
                 severity="MEDIUM",
                 description=(
                     "The HTTPS response does not include an HSTS header. Without "
@@ -288,15 +314,26 @@ class CryptographicFailuresScanner(ScannerBase):
 
     # ── Sensitive Data in URLs ────────────────────────────────────────────
 
+    def _redact_query(self, url: str) -> str:
+        """*url* with the value of every sensitive parameter removed."""
+        parsed = urlparse(url)
+        parts = []
+        for part in parsed.query.split("&"):
+            name, sep, _ = part.partition("=")
+            sensitive = unquote_plus(name).lower() in self.SENSITIVE_PARAM_NAMES
+            parts.append(f"{name}=REDACTED" if sep and sensitive else part)
+        return parsed._replace(query="&".join(parts)).geturl()
+
     def _check_sensitive_in_url(self, url: str) -> None:
         """Flag URLs that contain sensitive parameter names."""
         parsed = urlparse(url)
         if not parsed.query:
             return
 
-        for param in parsed.query.lower().split("&"):
-            name = param.split("=")[0]
+        for part in parsed.query.split("&"):
+            name = unquote_plus(part.partition("=")[0]).lower()
             if name in self.SENSITIVE_PARAM_NAMES:
+                safe_url = self._redact_query(url)      # the report must not leak it again
                 self.findings.append(self._finding(
                     title=f"Sensitive Parameter '{name}' Transmitted in URL",
                     severity="HIGH",
@@ -306,7 +343,7 @@ class CryptographicFailuresScanner(ScannerBase):
                         f"servers, proxies, browsers, and CDNs, and appear in "
                         f"Referer headers sent to third parties."
                     ),
-                    evidence=f"URL: {url[:200]}",
+                    evidence=f"URL: {safe_url[:200]}",
                     recommendation=(
                         "Transmit sensitive parameters in the POST body over "
                         "HTTPS, never in the URL. For session tokens, use "
@@ -314,7 +351,7 @@ class CryptographicFailuresScanner(ScannerBase):
                     ),
                     owasp_id="A02:2021",
                     cwe_id="CWE-598",
-                    url=url,
+                    url=safe_url,
                     parameter=name,
                 ))
                 break  # One finding per URL
