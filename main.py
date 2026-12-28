@@ -69,7 +69,7 @@ from agentic.evidence_store import EvidenceStore
 from agentic.llm_client     import LLMConfig, LLMConfigError, OpenAICompatibleClient
 from agentic.orchestrator   import Orchestrator, ReplayClientAdapter, replay_registry
 from agentic.planner        import DEFAULT_GOAL as AGENTIC_GOAL
-from agentic.tool_registry  import ToolRegistry
+from agentic.tool_registry  import PHASE4_TOOLS, ToolRegistry
 
 log = get_logger(__name__)
 
@@ -739,6 +739,26 @@ def enabled_modules(cfg=None) -> list:
     return [m for m in ALL_MODULES if cfg.get(f"modules.{m}", True) is not False]
 
 
+def _valid_module_names(agentic: bool = False) -> list:
+    """Names accepted in ``--modules``: the native modules, plus the Phase 4
+    reconnaissance tools **only** with ``--agentic`` on (§I.4)."""
+    return list(ALL_MODULES) + (list(PHASE4_TOOLS) if agentic else [])
+
+
+def _resolve_module_list(text: str, *, agentic: bool = False) -> list:
+    """``--modules`` (comma-separated) -> a validated list of module names.
+
+    Raises :class:`ValueError` for a name that is not valid for this run (the
+    Phase 4 tools are agentic-only, so they are rejected with ``--agentic`` off).
+    """
+    names = [m.strip().lower() for m in str(text or "").split(",") if m.strip()]
+    valid = _valid_module_names(agentic)
+    invalid = sorted(set(names) - set(valid))
+    if invalid:
+        raise ValueError(f"Unknown modules: {invalid}. Valid: {valid}")
+    return names
+
+
 def build_parser() -> argparse.ArgumentParser:
     # config.yaml supplies the defaults; a command-line flag always wins.
     cfg       = load_config()
@@ -1038,9 +1058,31 @@ def _agentic_modules(args: argparse.Namespace) -> list:
     return [m.strip().lower() for m in text.split(",") if m.strip()]
 
 
+def _agentic_tool_options(profile: AgenticProfile) -> dict:
+    """Profile options for the Phase 4 reconnaissance tools (§I.4, §I.6)."""
+    return {
+        "nmap_path": profile.nmap_path,
+        "subfinder_path": profile.subfinder_path,
+        "vuln_db_path": profile.vuln_db_path,
+        "subdomain_cap": profile.subdomain_cap,
+        "subdomain_dns_fallback": profile.subdomain_dns_fallback,
+    }
+
+
 def _agentic_registry(args: argparse.Namespace) -> ToolRegistry:
-    """The agentic tool registry: restricted to the enabled module set (§E)."""
-    return ToolRegistry(_agentic_modules(args))
+    """The agentic tool registry: the enabled modules **plus** any enabled
+    Phase 4 reconnaissance tool (§E, §I.4).
+
+    The four Phase 4 tools (``nmap``, ``subdomains``, ``server_analysis``,
+    ``vuln_lookup``) are agentic-only: they are accepted here only because this
+    registry is built for an agentic run, and only when named in the run's
+    enabled module set (``--modules``). Their options come from the effective
+    profile (``nmap_path``, ``subfinder_path``, ``vuln_db_path``,
+    ``subdomain_cap``, ``subdomain_dns_fallback``).
+    """
+    profile = getattr(args, "_agentic_profile", None) or AgenticProfile()
+    return ToolRegistry(_agentic_modules(args), agentic_tools=True,
+                        tool_options=_agentic_tool_options(profile))
 
 
 def _agentic_scope(args: argparse.Namespace) -> list:
@@ -1340,10 +1382,11 @@ def main() -> int:
             log.error("Every module is disabled in config.yaml")
             return 2
     else:
-        args.modules = [m.strip().lower() for m in args.modules.split(",")]
-        invalid = set(args.modules) - set(ALL_MODULES)
-        if invalid:
-            log.error("Unknown modules: %s. Valid: %s", sorted(invalid), ALL_MODULES)
+        try:
+            args.modules = _resolve_module_list(
+                args.modules, agentic=bool(getattr(args, "agentic", False)))
+        except ValueError as exc:
+            log.error("%s", exc)
             return 2                        # configuration error, not "findings"
 
     return run_scan(args)

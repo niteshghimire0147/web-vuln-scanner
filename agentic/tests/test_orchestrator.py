@@ -706,6 +706,53 @@ def test_dropped_findings_are_counted_per_module_with_reasons(tmp_path):
     assert [f["title"] for f in result.findings] == [admitted["title"]]
 
 
+def test_the_planner_prompt_carries_the_per_module_drop_counts(tmp_path):
+    """§I.3: dropped counts + bounded reasons reach the planner untrusted block."""
+    store = _store(tmp_path)
+    admitted = _admitted_finding(store)
+    dropped = [
+        {"title": "Missing Security Header: X-Frame-Options", "url": URL,
+         "severity": "MEDIUM", "cwe_id": "CWE-693", "evidence": "missing header"},
+        {"title": "Missing Security Header: X-Content-Type-Options", "url": URL,
+         "severity": "MEDIUM", "cwe_id": "CWE-693", "evidence": "missing header"},
+    ]
+    tool = FakeTool(findings=[admitted] + dropped)
+    client = ScriptedClient(
+        planner=[_plan_reply(_step()), _plan_reply(_step())],
+        evaluator=[_continue(), _stop("goal_proven")])
+    orch, _ = _orchestrator(tmp_path, client, tool, store=store)
+
+    result = orch.run()
+
+    planner_requests = [r for r in client.requests if r.get("kind") == "planner"]
+    assert len(planner_requests) == 2, "the second planning turn sees the first round"
+
+    def _payload(request):
+        user = request["messages"][1]["content"]
+        return user, json.loads(
+            user.split("<<<TARGET DATA\n", 1)[1].split("\nDATA>>>", 1)[0])
+
+    first_user, first = _payload(planner_requests[0])
+    assert first["findings_by_module"] == {}, "no findings yet on the first turn"
+
+    second_user, second = _payload(planner_requests[1])
+    row = second["findings_by_module"]["headers"]
+    assert row["admitted"] == 1 and row["dropped"] == 2
+    assert len(row["dropped_reasons"]) == 1, "identical reasons are deduplicated"
+    assert "references no evidence entry" in row["dropped_reasons"][0]
+    # target-derived text stays inside the untrusted-data block
+    assert second_user.index("<<<TARGET DATA") < second_user.index("findings_by_module") \
+        < second_user.index("DATA>>>")
+    # the bounded view is hoisted — the nested copy is not repeated
+    assert "findings_by_module" not in second["evidence_summary"]["agentic_run"]
+    assert second["evidence_summary"]["agentic_run"]["dropped"] == 2
+    # the prompt and the run record are built from the same accumulator
+    summary = result.findings_summary
+    assert summary["modules"]["headers"]["dropped"] == len(dropped) * 2
+    assert summary["dropped_reasons"][0]["module"] == "headers"
+    assert summary["admitted"] == len(result.findings)
+
+
 def test_persist_false_writes_no_record_and_no_state_line(tmp_path):
     tool = FakeTool()
     client = ScriptedClient(planner=[_plan_reply(_step())], evaluator=[_stop("goal_proven")])

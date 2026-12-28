@@ -403,30 +403,40 @@ coverage-ledger entry so the planner sees it.
 
 **Deterministic — no LLM import, no LLM call.** A finding is admitted only when
 an extractor locates the claimed signal in a real evidence entry of the same
-run (`evidence_ref` first, then `evidence_refs`):
+run (`evidence_ref` first, then `evidence_refs`). Since Phase 4 (4a/4b-1) each
+finding class has its own extractor: a fixed parse of the finding's own
+`evidence` text into a claim, verified against the stored entry.
 
 | Extractor | Criterion |
 |---|---|
 | `sqli` | the existing `FalsePositiveFilter.evaluate_sqli` — a DB error signature in the captured response body |
 | `xss` | the existing `FalsePositiveFilter.evaluate_xss` — the payload reflected unencoded in the captured response body |
-| `generic` | the finding's `evidence` field appears verbatim in the captured response body |
+| `header` | `GET <url> → Response missing: <H>` — `<H>` absent from a **complete** capture (`response.headers_scope == "complete"`, §I.2) of that URL; `<H>: <value>` — the stored response header contains the value |
+| `crypto` | `Target scheme: <s>`, `HTTP GET <url> → <n>`, `Pattern matched near: '<snippet>'`, `No '<H>' header found` (complete capture, anchored to the finding's `url`), `Strict-Transport-Security: <v>`, `URL: <u>` — against the captured request URL / status / body / response headers |
+| `info` | `GET <url> → HTTP <n> … content validated`, `GET <url> → HTTP <n> …` (status; robots.txt `Disallow:` list) and `GET <url> → Response contains: '<sig>'` — against the captured request URL / status / body |
+| `nmap` | `nmap: <host> <port>/<proto> open[ <product> <version> \| script <id>]` and `nmap: <host> host script <id>` — against the bounded `<nmap_host>` XML block the nmap tool records (§I.4) |
+| `subdomains` | `subdomains: <host> listed in <domain> output` — the host must lie under the claimed domain and appear as a **whole token** in the recorded discovery output line (never inside a longer name) |
+| `server_analysis` | `server: <Header>: <value>` — the stored response header still carries the value; `tech: generator=<v>` / `tech: marker=<t>` — the value appears verbatim in the captured response body |
+| `vuln_lookup` | `lookup: <cve_id> matched <version>` — the CVE id and the version (delimited, never inside a longer version) appear in the recorded lookup line; `suspected` only, never `confirmed` |
+| `generic` | the finding's `evidence` field appears verbatim in the captured response body; also the fallback when a class claim does not parse (deterministic, fail-closed) |
 
 Native and agentic findings are therefore held to the same evidence criteria.
 An LLM verdict — even a mocked "confirmed" — cannot admit an unsupported
-finding; the gate only ever returns `suspected` or `unverified`.
+finding; the gate only ever returns `suspected` or `unverified`. Findings the
+gate refuses are recorded in the run's `findings_summary` per module
+(admitted / dropped) with the drop reason, and the planner sees a bounded view
+of that (`findings_by_module`, §I.3).
 
-**Current limitation (documented, Phase 4 work).** The shipped modules put a
-human-readable proof line in `evidence` (e.g. `GET url → Response missing:
-X-Frame-Options`), which is not a verbatim body substring, so in Phase 3 only
-SQLi/XSS findings (and any finding whose evidence string literally occurs in the
-body) are admitted; header/info/crypto findings are **dropped as `unverified`
-with the reason recorded** and are not reported as agentic findings. The
-`findings_summary` of the run record holds per-module admitted/dropped counts
-and the drop reasons. Phase 4 will add per-class extractors in `agentic/` only
-(parsing the finding's `evidence` claim: "missing → verify absence", "present →
-verify presence", "contains → verify substring") — no `modules/` change is
-needed. Related: the evidence entry keeps the 512-char redacted
-`body_excerpt` (§G.1), so a signal beyond that excerpt is not admitted.
+**Set-Cookie limitation (Phase 4, 4a).** Crypto findings about cookie flags
+(`Secure` / `HttpOnly` / `SameSite`) carry a `Set-Cookie: …` evidence line.
+Because `Set-Cookie` values are **never stored** in the evidence store (§G.1),
+the gate cannot verify such a claim: the `crypto` extractor refuses it with a
+stated reason (`Set-Cookie values are never stored in the evidence store`) and
+the finding stays dropped as `unverified`. Storing cookie *flags only* (no
+value) would be a future extension — not implemented (todo: §I.1).
+
+Related: the evidence entry keeps the 512-char redacted `body_excerpt` (§G.1),
+so a signal beyond that excerpt is not admitted.
 
 ### 13.6 Evaluator (`agentic/evaluator.py`)
 
@@ -522,3 +532,168 @@ normalisation; `agenticUsage` absent from both SARIF documents.
 | `agentic/evaluator.py` | LLM-backed evaluator (`Evaluator`, `EvaluatorDecision`) |
 | `agentic/orchestrator.py` | the loop, replay adapters, `OrchestratorResult` |
 | `agentic/tests/test_*.py` | Phase 3 tests incl. the loopback end-to-end test |
+
+Phase 4 additions (4a, 4b-1, 4b-2): `agentic/tools/nmap_tool.py` — the read-only
+`nmap` tool (`NmapTool`, `SAFE_SCRIPTS`, argv list, XML parsed with
+`xml.etree`, `nmap_not_installed` / `nmap_timeout` / `nmap_failed`), tested by
+`agentic/tests/test_nmap_tool.py`; `agentic/tools/subdomain_tool.py` — the
+read-only `subdomains` tool (`SubdomainTool`, `SUBDOMAIN_LABELS`,
+`subfinder_not_installed` / `subfinder_failed` / `subdomain_cap_exceeded` /
+`dns_failed`) with `agentic/domain_scope.py` (registered-domain derivation),
+tested by `agentic/tests/test_subdomain_tool.py`. The `nmap` / `subdomains`
+rows of `agentic/classify_action.py` / `agentic/plan.py` (`TOOL_ACTION_KINDS`)
+are `read_only` and both tools are agentic-only (not in `MODULE_SPECS` /
+`ToolRegistry`, wiring lands in 4d).
+
+### 13.11 Phase 4 reconnaissance tools (4b-1 `nmap`, 4b-2 `subdomains`)
+
+**`nmap` (`agentic/tools/nmap_tool.py`).** Three read-only action kinds —
+`port_scan` (`-sT -Pn`), `version_scan` (`-sT -Pn -sV`), `safe_script`
+(`-sT -Pn --script <frozen 12-id safe list>`) — always an **argv list**, never a
+shell, against **one** host (`urlsplit(url).hostname`, validated; CIDR, ranges,
+host lists, wildcards and option-looking hosts rejected). nmap's `-oX -` XML is
+parsed with `xml.etree` and turned into `open_port` / `service_version` /
+`nmap_script` findings, each with its own bounded, redacted `<nmap_host>` XML
+capture and an `nmap: <host> <port>/<proto> open[ …]` claim the `nmap` extractor
+re-parses and matches exactly. The child is killed at the budget's per-call
+timeout (`ExecutionContext.tool_timeout`); a missing binary is
+`status="error"`, `error="nmap_not_installed"` and the run continues.
+
+**`subdomains` (`agentic/tools/subdomain_tool.py`).** One read-only action kind,
+`enumerate`, over the **registered domain** derived from the target's host
+(`agentic/domain_scope.py`). This is the one documented **scope exception**
+(§I.4): the executor re-validates `subdomains/enumerate` against the registered
+domain instead of the origin scope, so the tool may be pointed at
+`https://example.com/` when the authorised target is `https://app.example.com/`;
+`allow_hosts` / the block list still apply first. **Discovered subdomains are not
+in scope** — a later step against one is refused `out_of_scope` even though the
+host is listed in the coverage ledger. Discovery order: `subfinder -d <domain>
+-silent` (argv list) → on a missing binary the pure-Python DNS fallback over the
+frozen 20-label list (`socket.getaddrinfo`, **no HTTP**) → `subfinder_not_installed`
+only when the fallback is disabled (`agentic.subdomain_dns_fallback: false`).
+`dns_failed` means the resolver itself failed; "no such name" is a normal empty
+result. More than `agentic.subdomain_cap` (default 50) distinct hosts fails the
+call with `subdomain_cap_exceeded` and records nothing. Each discovery yields an
+`INFORMATIONAL` `subdomain_discovery` finding (`subdomains: <host> listed in
+<domain> output`), an evidence entry holding the bounded output line, and a
+coverage-ledger asset `https://<host>`.
+
+**`subdomain_cap_exceeded` — fail closed, no partial results.** The call ends
+with `status="error"`, `error="subdomain_cap_exceeded"` and nothing is recorded
+(no findings, no evidence entries, no coverage assets): a silently truncated
+discovery would misrepresent coverage. Remedy: raise `agentic.subdomain_cap` or
+narrow the target. (A `subdomain_cap_mode: "error"|"truncate"` knob is an
+optional future extension, not implemented.)
+
+**`server_analysis` (`agentic/tools/server_analysis_tool.py`, 4c).** One GET
+(`allow_redirects=False`, no extra paths, no crawling) through the run's session,
+captured by §H.4 (`complete` header capture) plus a per-finding `allowlist`
+record. Local parse of that one response: `server_banner` findings for
+`Server` / `X-Powered-By` / `X-AspNet-Version` / `Via`
+(`server: <Header>: <value>`) and `tech_fingerprint` findings for a
+`<meta name="generator">` value (`tech: generator=<value>`) or a frozen body
+marker (`tech: marker=<token>`, `TECH_MARKERS`: WordPress, Drupal, Joomla,
+ASP.NET, Django, Next.js, React). Cookie-name markers are not emitted:
+`Set-Cookie` is never stored (§G.1), so such a claim could not be verified. The
+`server_analysis` extractor checks a banner against the stored response headers
+(`_header_present`) and a tech value verbatim in the captured body; findings are
+`suspected` at most. Note: the report dedupes by the collector's existing
+`(type, normalised_url, parameter)` fingerprint, so several `tech_fingerprint`
+findings for the same URL collapse to one **in the report** — the run record's
+`findings_summary` still counts every admitted finding.
+
+**`vuln_lookup` (`agentic/tools/vuln_lookup_tool.py`, 4c).** Offline only: reads
+the operator-supplied database at `agentic.vuln_db_path`
+(`{"version": 1, "entries": [{"product", "versions": [...], "cve_id",
+"cvss_score"}]}`). Product match is case-insensitive equality, version match is
+exact string equality. Each match yields a `known_vulnerability` finding
+(`lookup: <cve_id> matched <version>`, severity banded from `cvss_score`) plus
+one evidence entry holding the lookup line; the `vuln_lookup` extractor requires
+the CVE id and the version (delimited) in that line, so a match stays
+`suspected` — never `confirmed` (a version may be backported-patched). The tool
+**makes no outbound request of any kind**: it imports no network library and
+never touches the run's session (tests assert zero `responses` calls and use a
+spy session). An unset path, missing file, unreadable JSON or malformed database
+gives `status="error"`, `error="vuln_db_not_configured"` and the run continues.
+
+**Bounded payload generation (`agentic/tools/awptf_scan_tool.py`, §I.5, 4c).**
+A step's `inputs["payloads"]` (at most 5 strings, ≤ 120 printable characters, one
+line each) is accepted **only** for `sqli` / `xss` with `action_kind:
+"get_inject"`; a fixed exploit-class denylist (`PAYLOAD_DENY`: `into outfile`,
+`into dumpfile`, `load_file`, `xp_cmdshell`, `drop table`, `truncate table`,
+`delete from`, `insert into`, `grant `, `shutdown`, `--os-shell`, `webshell`,
+`web shell`) rejects anything else with `ValueError` (the step is refused, nothing
+is sent). The wrapper passes the list to the module as `custom_payloads` — the
+parameter the native `-w` path already feeds — and calls the module's own
+`scan_url_params` on up to 20 distinct query parameters of the step URL
+(`MAX_URL_PARAMS`, no crawling); **`modules/` is unchanged**. `classify_action`
+still governs: `get_inject` is `read_only`, `post_form` is `state_changing`
+(approval gate), admin paths `deny`; the executor re-classifies every step.
+
+**Profile keys added in 4c (`agentic/profile.py`, `config.yaml`).**
+`vuln_db_path` (string or null, default null), `subdomain_cap` (int 1..10000,
+default 50), `subdomain_dns_fallback` (bool, default true). Additive and
+data-only; unknown keys still fail validation. `nmap_path` / `subfinder_path`
+arrive with the 4d wiring.
+
+**Planner prompt (4c).** The system prompt now also states that a step refused
+as `out_of_scope` means the host is not in the operator's authorised scope and
+must not be retried — the operator widens scope via the profile.
+
+### 13.12 Phase 4 wiring, e2e and the byte-identical check (4d)
+
+**Registry (agentic-only).** `agentic/tool_registry.py` exposes
+`PHASE4_TOOLS = ("nmap", "subdomains", "server_analysis", "vuln_lookup")` and
+`ToolRegistry(enabled, agentic_tools=True, tool_options=…)`; `build_phase4_tool`
+turns the profile options into the tool instances. The four names are accepted
+**only** when the registry is built for an agentic run, and only when named in
+the run's enabled module set: with `--agentic` off they are unknown names,
+never registered, never catalogued, and the native scan is unchanged.
+
+**CLI.** `--modules` accepts the four Phase 4 tool names **only with
+`--agentic` on** (`_resolve_module_list`); without it the valid set is exactly
+`ALL_MODULES` (unchanged error message and exit code 2). `--modules all` still
+means the enabled **native** modules — enabling a Phase 4 tool always means
+naming it, e.g.
+`--agentic --modules headers,server_analysis,vuln_lookup,nmap,subdomains`.
+The catalogue the planner sees is the run's registry, so the Phase 4 entries
+appear only in agentic runs that enabled them.
+
+**Config keys (4d).** `nmap_path`, `subfinder_path`, `vuln_db_path`,
+`subdomain_cap` (1..10000, default 50), `subdomain_dns_fallback` (bool, default
+true) — parsed by `agentic/profile.py` from the `agentic:` block of
+`config.yaml` (placeholders there) or a `--agentic-profile` file, precedence
+CLI > `--agentic-profile` > `config.yaml` `agentic:` > schema defaults. An
+invalid value (wrong type, empty path, out-of-range cap) raises `ProfileError`
+→ **exit 2 at run start**, before any scan or target request.
+`_agentic_registry(args)` passes the effective profile's options into the
+registry.
+
+**Loopback e2e (4d).**
+`agentic/tests/test_agentic_e2e.py::test_phase4_tools_end_to_end_and_a_discovered_subdomain_stays_out_of_scope`
+runs the real CLI (`--agentic --modules headers,server_analysis,vuln_lookup,nmap,subdomains`)
+against a deterministic 127.0.0.1 target and a mock OpenAI-compatible endpoint
+with five planned steps: `server_analysis:get`, `vuln_lookup:lookup`,
+`nmap:port_scan` (a stand-in executable printing canned XML),
+`subdomains:enumerate` (a stand-in `subfinder` printing `api.example.test`),
+then `headers:get` on `https://api.example.test/` — which is **refused**
+(`status="skipped"`, `reason="out_of_scope"`) even though the host is in the
+coverage ledger. It asserts: 7 findings admitted, all `suspected`, each with an
+`evidence_ref` and the per-class extractor reason; `agentic_usage` populated;
+run record, `state.json` and the coverage ledger written; and that
+`--agentic-replay` reproduces the run with no provider call, no target request
+and no rewritten record.
+
+**Byte-identical check (`--agentic` off).** Baseline is a real detached
+checkout of the Phase 3 tag:
+`git worktree add --detach <tmp>/baseline v2.1.3-agentic-phase3` (not a
+reverse-patched copy). Both trees run the same argv against the same fixed
+loopback target:
+`--url http://127.0.0.1:<port>/ --modules headers,info,crypto --threads 1 --delay 0 --json --sarif -o <out>`.
+Zeroing only wall-clock fields — `timestamp`, `generated_at`,
+`findings[].timestamp`, `summary.module_stats.*.seconds`,
+`network.connection_health.hosts.*.avg_latency_seconds|max_latency_seconds|latencies`
+and the SARIF `runs[].invocations[].endTimeUtc` — the two JSON reports and the
+two SARIF documents are identical: **12 raw JSON leaves and 1 raw SARIF leaf
+differ (all wall-clock), 0 after normalisation**, 6 findings each, and
+`agenticUsage` is absent from both SARIF documents.

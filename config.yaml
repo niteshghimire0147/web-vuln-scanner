@@ -77,6 +77,19 @@ agentic:
     - .gov.cn
     - .edu
     - .edu.cn
+  # Phase 4 reconnaissance (§I.4, §I.6). All additive and data-only.
+  # Offline CVE database for the vuln_lookup tool (local JSON, version 1); null
+  # = not configured (the tool returns error="vuln_db_not_configured").
+  vuln_db_path: null
+  # Per-target cap on discovered subdomains (fail closed when exceeded).
+  subdomain_cap: 50
+  # When subfinder is not installed, fall back to the fixed DNS label list.
+  # Set to false to get error="subfinder_not_installed" instead.
+  subdomain_dns_fallback: true
+  # Optional absolute paths of the external binaries used by the Phase 4
+  # reconnaissance tools (null = the binary name on PATH: "nmap" / "subfinder").
+  nmap_path: null
+  subfinder_path: null
 
 rate_limit:
   enabled: true                   # observe server restrictions and back off politely

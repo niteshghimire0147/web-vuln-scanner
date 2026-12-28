@@ -118,6 +118,30 @@ def test_traffic_refs_are_additive_to_the_finding_context(tmp_path, monkeypatch)
 
 
 @resp_mock.activate
+def test_the_finding_carries_an_allowlist_entry_and_complete_traffic_entries(
+        tmp_path, monkeypatch):
+    """§I.1/§I.2: the per-finding record is an allowlist capture, traffic refs complete."""
+    resp_mock.add(resp_mock.GET, _ANY, status=200, body="ok",
+                  headers={"X-Frame-Options": "DENY", "Set-Cookie": "session=xyz"})
+    resp_mock.add(resp_mock.POST, _ANY, status=200, body="ok")
+    tool = _tool(monkeypatch, "multi", _MultiModule)
+    store = EvidenceStore("run-test", output_dir=str(tmp_path))
+
+    result = tool.run({"url": TARGET}, _ctx(store=store))
+
+    finding = result["findings"][0]
+    per_finding = store.get(finding["evidence_ref"])
+    assert per_finding["response"]["headers_scope"] == "allowlist"
+    assert "X-Frame-Options" not in per_finding["response"]["headers"]
+    assert finding["evidence_refs"] == result["meta"]["traffic_refs"]
+    for eid in finding["evidence_refs"]:
+        assert store.get(eid)["response"]["headers_scope"] == "complete"
+    captured = store.get(finding["evidence_refs"][0])["response"]["headers"]
+    assert captured["X-Frame-Options"] == "DENY"
+    assert "Set-Cookie" not in captured
+
+
+@resp_mock.activate
 def test_every_captured_exchange_is_redacted(tmp_path, monkeypatch):
     resp_mock.add(resp_mock.GET, _ANY, status=200, body="token=SUPERSECRET")
     resp_mock.add(resp_mock.POST, _ANY, status=200,

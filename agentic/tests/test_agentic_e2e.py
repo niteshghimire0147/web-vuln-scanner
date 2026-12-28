@@ -68,7 +68,10 @@ class _LLMHandler(BaseHTTPRequestHandler):
         messages = request.get("messages") or [{}]
         system = str(messages[0].get("content") or "")
         if "You are the planner" in system:
-            content = json.dumps({"steps": [self.server.plan_step]})
+            steps = self.server.plan_step
+            if isinstance(steps, dict):
+                steps = [steps]
+            content = json.dumps({"steps": list(steps)})
         else:
             content = json.dumps({"decision": "stop", "stop_reason": "goal_proven",
                                   "rationale": "the gate-bound findings are all we need"})
@@ -117,11 +120,11 @@ def loopback():
                                   llm=llm_srv, llm_url=llm_url)
 
 
-def _profile(tmp_path, llm_url):
+def _profile(tmp_path, llm_url, *, extra="", max_steps=4, max_tool_calls=6):
     path = tmp_path / "agentic-e2e.yaml"
     path.write_text(
-        "max_steps: 4\n"
-        "max_tool_calls: 6\n"
+        f"max_steps: {max_steps}\n"
+        f"max_tool_calls: {max_tool_calls}\n"
         "max_wall_seconds: 60\n"
         "max_llm_tokens: 50000\n"
         f"base_url: {llm_url}/v1\n"
@@ -129,7 +132,7 @@ def _profile(tmp_path, llm_url):
         "api_key_env: AGENTIC_E2E_KEY\n"
         "pricing:\n"
         "  input_per_1m: 0.5\n"
-        "  output_per_1m: 1.5\n", encoding="utf-8")
+        "  output_per_1m: 1.5\n" + extra, encoding="utf-8")
     return str(path)
 
 
@@ -195,12 +198,16 @@ def test_full_agentic_run_on_loopback_and_replay(tmp_path, monkeypatch, capsys, 
     assert record["tool_calls"][0]["evidence_refs"], "the tool call is evidence-bound"
 
     # ── every agentic finding went through the deterministic gate (§0.6) ─────
+    # Phase 4 (§I.1): the header extractor verifies each "missing <header>" claim
+    # against the complete full-traffic capture, so the loopback target's
+    # missing-header findings are admitted — always as `suspected` only.
     summary = record["findings_summary"]
-    assert summary["admitted"] == 0, "header findings are not verbatim body signals"
-    assert summary["dropped"] >= 1, "the headers module returned findings"
-    assert summary["modules"]["headers"]["dropped"] == summary["dropped"]
-    assert all(row["reason"] and row["module"] == "headers"
-               for row in summary["dropped_reasons"])
+    assert summary["admitted"] >= 1, "the headers module returned findings"
+    assert summary["dropped"] == 0
+    assert summary["modules"]["headers"]["admitted"] == summary["admitted"]
+    assert summary["dropped_reasons"] == []
+    assert summary["verification"]["suspected"] == summary["admitted"]
+    assert summary["verification"].get("confirmed", 0) == 0, "the gate never confirms"
     assert record["agentic_usage"]["llm_calls"] == 2
 
     state = json.loads((out_dir / ".agentic" / "state.json").read_text(encoding="utf-8"))
@@ -331,4 +338,187 @@ def test_an_admitted_finding_reaches_the_json_report_as_suspected(
     assert record["findings_summary"]["admitted"] == 1
     assert record["findings_summary"]["verification"]["suspected"] == 1
     assert record["findings_summary"]["verification"]["confirmed"] == 0
+
+
+# ── Phase 4 (4d): the four reconnaissance tools end to end on loopback ───────
+
+PHASE4_BODY = (
+    b"<html><head><meta name=\"generator\" content=\"MockGen 1.0\">"
+    b"<link rel=\"stylesheet\" href=\"/wp-content/style.css\"></head>"
+    b"<body>phase4</body></html>"
+)
+NMAP_XML = (
+    '<?xml version="1.0" encoding="UTF-8"?>\n'
+    '<nmaprun scanner="nmap" args="nmap -oX - -sT -Pn 127.0.0.1">'
+    '<host><status state="up"/><address addr="127.0.0.1" addrtype="ipv4"/>'
+    "<hostnames/><ports>"
+    '<port protocol="tcp" portid="80"><state state="open" reason="syn-ack"/>'
+    '<service name="http" product="mock-nginx" version="1.20.0"/></port>'
+    "</ports></host></nmaprun>\n"
+)
+
+
+class _Phase4TargetHandler(BaseHTTPRequestHandler):
+    """A deterministic target with a version banner, generator meta and marker."""
+
+    protocol_version = "HTTP/1.1"
+
+    def _respond(self, body):
+        self.send_response_only(200)
+        self.send_header("Content-Type", "text/html")
+        self.send_header("Content-Length", str(len(PHASE4_BODY)))
+        self.send_header("Server", "mock-nginx/1.20.0")
+        self.end_headers()
+        if body:
+            self.wfile.write(PHASE4_BODY)
+
+    def do_GET(self):                                    # noqa: N802 - http.server API
+        self.server.requests.append(("GET", self.path))
+        self._respond(body=True)
+
+    def do_HEAD(self):                                   # noqa: N802 - http.server API
+        self.server.requests.append(("HEAD", self.path))
+        self._respond(body=False)
+
+    def log_message(self, *_args):
+        pass
+
+
+def _fake_binary(tmp_path, name, stdout_text):
+    """A tiny executable that prints *stdout_text* whatever its arguments are."""
+    script = tmp_path / (name + "-impl.py")
+    script.write_text(f"import sys\nsys.stdout.write({stdout_text!r})\n",
+                      encoding="utf-8")
+    if os.name == "nt":
+        wrapper = tmp_path / (name + ".cmd")
+        wrapper.write_text(f'@echo off\r\n"{sys.executable}" "{script}" %*\r\n',
+                           encoding="utf-8")
+        return str(wrapper)
+    wrapper = tmp_path / name
+    wrapper.write_text(f"#!{sys.executable}\nimport sys\n"
+                       f"sys.stdout.write({stdout_text!r})\n", encoding="utf-8")
+    wrapper.chmod(0o755)
+    return str(wrapper)
+
+
+def _phase4_steps(target_url):
+    """Five planner steps: the four Phase 4 tools, then an out-of-scope step."""
+    def _step(number, tool, inputs):
+        return {"step": number, "tool": tool, "inputs": inputs,
+                "side_effect": "read_only", "rationale": "phase 4 recon",
+                "depends_on": []}
+
+    return [
+        _step(1, "server_analysis", {"url": target_url + "/", "action_kind": "get"}),
+        _step(2, "vuln_lookup", {"url": target_url + "/", "action_kind": "lookup",
+                                 "product": "mock-nginx", "version": "1.20.0"}),
+        _step(3, "nmap", {"url": target_url + "/", "action_kind": "port_scan"}),
+        _step(4, "subdomains", {"url": "https://example.test/", "action_kind": "enumerate"}),
+        _step(5, "headers", {"url": "https://api.example.test/", "action_kind": "get"}),
+    ]
+
+
+def test_phase4_tools_end_to_end_and_a_discovered_subdomain_stays_out_of_scope(
+        tmp_path, monkeypatch, capsys):
+    """The four Phase 4 tools run through the real CLI on loopback (§I.4, 4d).
+
+    nmap / subfinder are tiny stand-in executables (they print a canned XML
+    document / hostname); the agentic-only tools are enabled by naming them in
+    ``--modules``; the operator-widened scope (loopback + ``example.test``) is
+    monkeypatched in. The discovered ``api.example.test`` becomes a coverage
+    asset but is **not** in scope: the next step against it is refused.
+    """
+    out_dir = tmp_path / "out"
+    monkeypatch.setattr(awptf_main, "_output_dir", lambda: str(out_dir))
+    monkeypatch.setenv("AGENTIC_E2E_KEY", "e2e-test-key")
+    db = tmp_path / "vuln_db.json"
+    db.write_text(json.dumps({"version": 1, "entries": [
+        {"product": "mock-nginx", "versions": ["1.20.0"], "cve_id": "CVE-2024-0001",
+         "cvss_score": 9.8}]}), encoding="utf-8")
+    nmap_bin = _fake_binary(tmp_path, "fake-nmap", NMAP_XML)
+    subfinder_bin = _fake_binary(tmp_path, "fake-subfinder", "api.example.test\n")
+    modules = "headers,server_analysis,vuln_lookup,nmap,subdomains"
+
+    with _serve(_Phase4TargetHandler) as (target, target_url):
+        steps = _phase4_steps(target_url)
+        with _serve(_LLMHandler, plan_step=steps) as (llm, llm_url):
+            profile = _profile(
+                tmp_path, llm_url, max_steps=8, max_tool_calls=10,
+                extra=(f"nmap_path: {nmap_bin.replace(os.sep, '/')}\n"
+                       f"subfinder_path: {subfinder_bin.replace(os.sep, '/')}\n"
+                       f"vuln_db_path: {db.as_posix()}\n"
+                       "subdomain_cap: 50\n"
+                       "subdomain_dns_fallback: false\n"))
+            # The operator authorised the loopback origin and example.test.
+            monkeypatch.setattr(awptf_main, "_agentic_scope",
+                                lambda _args: [target_url, "https://example.test"])
+            monkeypatch.setattr(awptf_main, "_agentic_replay_scope",
+                                lambda _args: [target_url, "https://example.test"])
+
+            code = _run(["--url", target_url + "/", "--modules", modules, "--json",
+                         "--threads", "1", "--delay", "0",
+                         "-o", str(tmp_path / "report"),
+                         "--agentic", "--agentic-profile", profile], monkeypatch, capsys)
+
+            assert code == 0, "the exit code reflects the (non-high) native findings"
+            assert len(llm.requests) == 2
+            report = json.loads((tmp_path / "report.json").read_text(encoding="utf-8"))
+            assert report["agentic_usage"]["llm_calls"] == 2
+
+            record_path = next((out_dir / ".agentic" / "runs").glob("*.json"))
+            record = json.loads(record_path.read_text(encoding="utf-8"))
+            run_id = record["run_id"]
+            assert record["stop_reason"] == "goal_proven"
+            calls = record["tool_calls"]
+            assert [c["tool"] for c in calls] == [
+                "server_analysis", "vuln_lookup", "nmap", "subdomains", "headers"]
+            assert [c["status"] for c in calls[:4]] == ["ok"] * 4, calls[:4]
+            # the discovered subdomain is a coverage asset, NOT in scope
+            assert calls[4]["status"] == "skipped"
+            assert calls[4]["error"] == "target out of scope: https://api.example.test/"
+            assert calls[4]["result"]["meta"]["reason"] == "out_of_scope"
+
+            summary = record["findings_summary"]
+            assert summary["verification"]["confirmed"] == 0
+            assert summary["modules"]["server_analysis"]["admitted"] == 3
+            assert summary["modules"]["vuln_lookup"]["admitted"] == 1
+            assert summary["modules"]["nmap"]["admitted"] == 2
+            assert summary["modules"]["subdomains"]["admitted"] == 1
+            assert summary["dropped"] == 0
+
+            ledger = json.loads((out_dir / ".agentic" / "coverage"
+                                 / f"{run_id}.json").read_text(encoding="utf-8"))
+            assets = {asset["url"] for asset in ledger["assets"]}
+            assert "https://api.example.test" in assets, "recorded as an asset"
+            assert "https://example.test/" in assets
+            state = json.loads((out_dir / ".agentic" / "state.json")
+                               .read_text(encoding="utf-8"))
+            assert [row["run_id"] for row in state["runs"]] == [run_id]
+
+            agentic_findings = [f for f in report["findings"]
+                                if f.get("source") == "agentic"]
+            # 7 findings were admitted (3 server_analysis + 1 vuln_lookup + 2 nmap
+            # + 1 subdomains); the report shows 6 because the collector's
+            # (type, url, parameter) fingerprint collapses the two
+            # ``tech_fingerprint`` findings of the same URL into one. The run
+            # record keeps every admitted finding.
+            assert summary["admitted"] == 7
+            assert len(agentic_findings) == 6, [f["title"] for f in agentic_findings]
+            for finding in agentic_findings:
+                assert finding["verification_status"] == "suspected"
+                assert finding["evidence_ref"], "every admitted finding is evidence-bound"
+                assert finding["verification_reason"].split(" extractor:")[0] in {
+                    "server_analysis", "vuln_lookup", "nmap", "subdomains"}
+
+            # ── replay: no provider call, no target request, nothing rewritten ──
+            record_before = record_path.read_bytes()
+            target_before, llm_before = len(target.requests), len(llm.requests)
+            replay_code = _run(["--url", target_url + "/", "--modules", modules,
+                                "--agentic", "--agentic-profile", profile,
+                                "--agentic-replay", run_id], monkeypatch, capsys)
+
+            assert replay_code == 0, "the recorded Phase 4 run replays cleanly"
+            assert len(llm.requests) == llm_before, "a replay makes no provider call"
+            assert len(target.requests) == target_before, "a replay makes no target request"
+            assert record_path.read_bytes() == record_before
 

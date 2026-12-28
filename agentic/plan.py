@@ -51,6 +51,11 @@ TOOL_ACTION_KINDS: Dict[str, Tuple[str, ...]] = {
     "bac":     ("get_browse", "verb_tamper"),
     "auth":    ("login_attempt",),
     "ai":      ("chat_probe", "live_post"),
+    # Phase 4 (§I.4): agentic-only tools; not in the native module registry.
+    "nmap":       ("port_scan", "version_scan", "safe_script"),
+    "subdomains": ("enumerate",),
+    "server_analysis": ("get",),
+    "vuln_lookup": ("lookup",),
 }
 
 _TOOL_DESCRIPTIONS: Dict[str, str] = {
@@ -64,6 +69,13 @@ _TOOL_DESCRIPTIONS: Dict[str, str] = {
     "bac":     "broken access control / IDOR",
     "auth":    "broken authentication (default credentials, JWT)",
     "ai":      "AI/LLM surface checks (chat probe, live post)",
+    "nmap":    "read-only port / service scan of the single in-scope host (agentic-only)",
+    "subdomains": ("DNS-only subdomain enumeration of the target's registered domain "
+                   "(agentic-only; discovered hosts are NOT in scope)"),
+    "server_analysis": ("one GET: server banner headers + technology markers "
+                        "(agentic-only)"),
+    "vuln_lookup": ("offline lookup of a product/version in the operator-supplied "
+                    "CVE database (agentic-only, no network)"),
 }
 
 

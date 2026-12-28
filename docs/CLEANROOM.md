@@ -12,7 +12,13 @@ cover the safety architecture (approval gate/queue, budget, evidence store,
 coverage ledger, full-traffic capture, run records/replay, `agentic_usage`);
 Phase 3 — extended to cover the orchestrator loop (LLM client, plan schema,
 planner, anti-hallucination gate, executor, evaluator, orchestrator, replay
-mode, CLI wiring).
+mode, CLI wiring); Phase 4 — extended to cover the read-only reconnaissance
+plane: per-class gate extractors, the evidence-store `response.headers_scope`
+marker, the planner `findings_by_module` view (4a), the `nmap` tool (4b-1), the
+`subdomains` tool with its registered-domain scope exception (4b-2), the
+`server_analysis` / `vuln_lookup` tools with bounded payload generation (4c) and
+the registry / profile / CLI wiring with the loopback e2e and the
+byte-identical check (4d).
 
 ## Attestation
 
@@ -66,6 +72,33 @@ and the public sources above. It is not derived from any vendor document.
   (all under `agentic/`) and the additive CLI wiring in `main.py`; the
   deterministic core (`core/verification.py`, `core/result_collector.py`,
   `core/scanner_engine.py`, `modules/`, `reporter/*`) is unchanged.
+* Phase 4 (batches 4a, 4b-1, 4b-2, 4c) adds `agentic/tools/nmap_tool.py` (the
+  read-only nmap tool: argv list, no shell, the frozen safe-category NSE
+  allow-list, XML parsed with `xml.etree`), `agentic/tools/subdomain_tool.py`
+  (the read-only subdomains tool: `subfinder` argv list or a pure-DNS fallback
+  over a frozen 20-label list) with `agentic/domain_scope.py` (registered-domain
+  derivation for the documented scope exception), `agentic/tools/
+  server_analysis_tool.py` (one GET + a local banner/technology parse with a
+  frozen 7-entry marker table), `agentic/tools/vuln_lookup_tool.py` (offline
+  lookup in the operator-supplied local JSON database — no network code at all)
+  and the bounded payload path in `agentic/tools/awptf_scan_tool.py`, plus the
+  per-class gate extractors, the evidence-store `response.headers_scope` marker,
+  the planner `findings_by_module` view and the registry / profile / CLI wiring
+  (`agentic/tool_registry.py`, `agentic/profile.py`, `main.py`) — again under
+  `agentic/`, `config.yaml` and the additive `main.py` hooks only; `modules/`,
+  `core/verification.py`, `core/result_collector.py`, `core/scanner_engine.py`
+  and `reporter/*` are unchanged. Nothing from nmap or subfinder (no source, NSE
+  script library, subdomain wordlist or output corpus) is vendored: the tools
+  run the operator's installed binaries and parse their output; the allow-list
+  of script ids, the 20 fallback labels and the 7 technology markers are short
+  lists of public names written for this project, not copied datasets. No CVE
+  data is bundled: `vuln_lookup` reads only the operator's own database file.
+* With `--agentic` off, the JSON and SARIF reports are byte-identical to the
+  Phase 3 tag `v2.1.3-agentic-phase3` (`cc646f9`) after normalising wall-clock
+  fields only — verified in 4d against a real
+  `git worktree add --detach <tmp> v2.1.3-agentic-phase3` checkout (12 raw
+  JSON leaves + 1 raw SARIF leaf differ, all wall-clock; 0 after normalisation;
+  `agenticUsage` absent from both SARIF documents).
 * The new modules and tests are original: unit tests use `pytest` + `responses`,
   scripted in-memory model clients and a local fixed HTTP target; the Phase 3
   end-to-end test runs a mock target and a mock OpenAI-compatible endpoint on

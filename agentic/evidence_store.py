@@ -45,14 +45,48 @@ _EXCERPT_CAP = 512
 DEFAULT_MAX_TOTAL_BYTES = 100 * 1024 * 1024
 DEFAULT_RETENTION_DAYS = 30
 
-# Headers that are kept (canonicalised) and never stored.
+# Headers that are kept (canonicalised). Request headers keep the narrow Phase 2
+# allow-list; response headers retain the headers the agentic finding classes
+# report on (docs/AGENTIC_DESIGN.md §I.2) so a presence or absence claim can be
+# verified against the capture. Cookie / Set-Cookie / Authorization are never
+# stored on either side.
 _HEADER_ALLOW = {
     "content-type": "Content-Type",
     "content-length": "Content-Length",
     "location": "Location",
     "server": "Server",
 }
+_RESPONSE_HEADER_ALLOW = {
+    **_HEADER_ALLOW,
+    "x-frame-options": "X-Frame-Options",
+    "content-security-policy": "Content-Security-Policy",
+    "x-content-type-options": "X-Content-Type-Options",
+    "referrer-policy": "Referrer-Policy",
+    "permissions-policy": "Permissions-Policy",
+    "strict-transport-security": "Strict-Transport-Security",
+    "x-xss-protection": "X-XSS-Protection",
+    "x-powered-by": "X-Powered-By",
+    "x-aspnet-version": "X-AspNet-Version",
+    "x-aspnetmvc-version": "X-AspNetMvc-Version",
+    "via": "Via",
+}
 _HEADER_DENY = {"cookie", "set-cookie", "authorization"}
+
+# ``response.headers_scope`` (docs §I.2): an entry recorded from a *complete*
+# response header mapping (the §H.4 full-traffic capture) can prove a header is
+# absent; one recorded from a partial mapping (the per-finding record, built
+# from the four context headers) cannot. Entries written before Phase 4 carry
+# no field and are treated as ``allowlist`` (conservative default).
+HEADERS_SCOPE_COMPLETE = "complete"
+HEADERS_SCOPE_ALLOWLIST = "allowlist"
+
+# Lower-case names of the response headers the store retains (docs §I.2): the
+# set an absence claim can be verified against.
+RESPONSE_HEADER_RETENTION = frozenset(_RESPONSE_HEADER_ALLOW)
+
+# Public alias of the excerpt cap; header values are redacted then truncated to
+# this many characters.
+EXCERPT_CAP = _EXCERPT_CAP
 
 _ID_RE = re.compile(r"^ev-\d{6}-[0-9a-f]{16}$")
 _ID_UNSAFE = re.compile(r"[^A-Za-z0-9_-]")
@@ -78,14 +112,23 @@ def redact(text: Optional[str], cap: int = _EXCERPT_CAP) -> Optional[str]:
     return _llm_redact(text, cap)
 
 
-def _redact_headers(headers: Optional[Dict[str, str]]) -> Dict[str, str]:
-    """Keep only allow-listed, non-secret headers; cookies/auth never stored."""
+def _redact_headers(
+    headers: Optional[Dict[str, str]],
+    allow: Optional[Dict[str, str]] = None,
+) -> Dict[str, str]:
+    """Keep only retained, non-secret headers; cookies/auth never stored.
+
+    ``allow`` selects the retention list (``_HEADER_ALLOW`` for request headers,
+    ``_RESPONSE_HEADER_ALLOW`` for response headers); a denied name is dropped
+    whatever the list says.
+    """
     result: Dict[str, str] = {}
+    allowed = _HEADER_ALLOW if allow is None else allow
     for name, value in (headers or {}).items():
         lname = str(name).lower()
         if lname in _HEADER_DENY:
             continue
-        canonical = _HEADER_ALLOW.get(lname)
+        canonical = allowed.get(lname)
         if canonical is not None:
             result[canonical] = redact(str(value)) or ""
     return result
@@ -165,12 +208,19 @@ class EvidenceStore:
         response_status: Optional[int] = None,
         response_headers: Optional[Dict[str, str]] = None,
         response_body: Optional[str] = None,
+        response_headers_complete: bool = False,
     ) -> str:
         """Store one redacted exchange and return its id.
 
         Redaction happens before anything is persisted. Raises
         :class:`EvidenceCapExceeded` (and sets ``stop_reason``) when the
         total-size cap would be exceeded.
+
+        ``response_headers_complete`` marks a capture made from the *complete*
+        response header mapping (the §H.4 full-traffic capture): it is stored as
+        ``response.headers_scope = "complete"`` and is the only kind of entry an
+        absence claim may be verified against (docs/AGENTIC_DESIGN.md §I.2). A
+        partial capture (the per-finding record) is ``"allowlist"``.
         """
         with self._lock:
             if self.stop_reason is not None:
@@ -189,8 +239,10 @@ class EvidenceStore:
                 },
                 "response": {
                     "status": response_status,
-                    "headers": _redact_headers(response_headers),
+                    "headers": _redact_headers(response_headers, _RESPONSE_HEADER_ALLOW),
                     "body_excerpt": redact(response_body),
+                    "headers_scope": (HEADERS_SCOPE_COMPLETE if response_headers_complete
+                                      else HEADERS_SCOPE_ALLOWLIST),
                 },
             }
             payload = json.dumps(entry, indent=2, sort_keys=True).encode("utf-8")
