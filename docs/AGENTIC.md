@@ -756,3 +756,181 @@ checkout, same argv and fixed loopback target as §13.12; differing fields are
 enumerated first: JSON 13 wall-clock leaves + SARIF `endTimeUtc` + one
 generated-timestamp line in HTML and in Markdown → **0 non-timing diffs**;
 `compliance`, `compliance_refs` and `agenticUsage` absent from both trees.
+
+### 13.14 Phase 6 — the read-only `browser` tool (Playwright; SPA coverage)
+
+**What it is.** `browser:render` loads one in-scope URL in headless Chromium and
+inspects the **rendered** page — the gap a requests-based crawler cannot close:
+JS-rendered HTML, client-side forms, DOM-XSS source→sink signals, secrets in
+inline scripts and same-origin bundles, and the page's own network attempts.
+Design authority: `docs/AGENTIC_DESIGN.md` §K. The tool is **read-only by
+construction**: `side_effect = "read_only"`, `estimated_cost {"requests": 1,
+"tokens": 0}`, one page load per call, and admin-path URLs stay `deny` before
+the tool ever runs. **Nothing is clicked, typed, submitted or evaluated by the
+tool**: no form submission, no login attempt, no `page.evaluate`, no clicking —
+so stored-XSS, interaction and authenticated-workflow testing are **out of
+scope** (§K.0), not deferred promises.
+
+**Enable it.** `--agentic --modules browser`. The name is agentic-only: with
+`--agentic` off it is the existing `Unknown modules: ['browser']` error (exit
+2), and `--modules all` still means the enabled **native** modules. In the plan
+the tool appears as `browser:render`; the planner sees it only in agentic runs
+that enabled it.
+
+**Install Playwright (optional dependency, §K.5).** `playwright` is **not** in
+`requirements.txt`. When the import fails the tool returns `status="error",
+error="browser_not_installed"`, the run continues and the coverage row is
+`status="error"`:
+
+```
+pip install playwright
+playwright install chromium
+```
+
+The Phase 6 tests that need a real browser skip cleanly when Playwright or its
+Chromium build is absent; the not-installed path is tested by forcing the
+import to fail.
+
+**Profile keys (§K.6).** `agentic:` block of `config.yaml` or a
+`--agentic-profile` file (precedence CLI > `--agentic-profile` > `config.yaml` >
+defaults; an invalid value is `ProfileError` → exit 2 before any request):
+
+| key | range / default | meaning |
+|---|---|---|
+| `browser_timeout` | 1..600, default 60 | the tool's single per-call hard cap (one deadline) |
+| `browser_page_timeout` | 1..300, default 30 | `page.goto` timeout → `page_load_timeout` |
+| `browser_networkidle_timeout` | 1..120, default 15 | `networkidle` wait bound; expiry is *not* an error |
+| `browser_js_bundle_cap` | 1024..16777216, default 1048576 | bytes scanned per same-origin JS bundle |
+| `browser_network_cap` | 1..1000, default 100 | requests recorded by the route handler (scope enforcement is never capped) |
+
+`browser_timeout` is **one deadline**, fixed at call start, covering the
+pre-flight, the launch, the navigation, the networkidle wait and the
+extraction: every Playwright timeout shrinks to `min(its own bound, time left)`.
+Expiry before or during the render is `browser_timeout`; expiry during
+extraction stops further bundle downloads and keeps the findings already
+collected. The effective bound is `min(browser_timeout,
+tool_timeout_seconds)` — the executor's `run_tool_call` wrapper (§E).
+
+**Error codes and refusals.**
+
+| outcome | `error` | `meta` |
+|---|---|---|
+| `status="error"` | `browser_not_installed` | `code="browser_not_installed"` |
+| `status="error"` | `browser_timeout` | `code="browser_timeout"` (the deadline) |
+| `status="error"` | `page_load_timeout` | `code="page_load_timeout"` (`page.goto`) |
+| `status="error"` | `"<ExceptionType>: <message>"` | `code="browser_failed"` |
+| `status="skipped"` | `host blocked` / `host not allowed: <url>` / `target out of scope: <url>` / `host paused` | `reason` ∈ `host_blocked` / `host_not_allowed` / `out_of_scope` / `host_paused` |
+
+Every refusal is decided **before** any request or browser launch (a paused
+host is caught by the pre-flight `GET` on the guarded session — no browser is
+launched). `status="error"` never stops the run (§G.3). A pre-flight 4xx/5xx
+still launches Chromium — a 404 page can be a JS app; only a transport
+exception is `browser_failed`.
+
+**Scope is enforced before every browser request.** `page.route("**/*", …)` is
+registered **before** `page.goto`: every request the page attempts — the
+navigation, redirect hops, subresources, XHR/fetch, beacons — is checked
+(block → allow → scope, plus the rate-limiter pause state) **before it is
+sent**. Out of scope → `route.abort()` + an informational
+`browser_out_of_scope_request` finding; paused host → `route.abort()` +
+`browser_host_paused`; otherwise `route.continue_()`. The browser never
+receives an out-of-scope response, so the landed URL is in scope by
+construction. Inline `data:`/`blob:`/`about:` URLs carry no network egress and
+are allowed. The run's `--cookie` jar is seeded into the browser context so an
+authenticated SPA renders; cookie **names** are captured, cookie values are
+never logged or recorded.
+
+**WebSocket scope enforcement (§K.7 amendment B).** `page.route` covers
+HTTP/HTTPS only, so `context.on("websocket", …)` checks every WebSocket the page
+creates (block → allow → scope; a `ws://` URL is checked as its `http://`
+origin, `wss://` as `https://`) and closes an out-of-scope socket immediately
+(`ws.close()`) — the handler runs on WebSocket creation, before any frames are
+sent — recording an informational `browser_out_of_scope_websocket` finding. An
+in-scope socket is left open; WebSocket **frames are never inspected** in
+Phase 6. Playwright offers no pre-connect hook for WebSockets (unlike
+`page.route` for HTTP), so the upgrade request may leave before the close.
+
+**Findings (`module="browser"`) and the gate.** Every finding is
+evidence-bound and admitted by the deterministic `browser` gate class — the
+claim line is parsed, then verified against the recorded capture; a failed
+check drops the finding (§K.3):
+
+| type | severity | claim line | gate verification |
+|---|---|---|---|
+| `browser_secret_in_js` | HIGH (CWE-798) | `browser: secret <type> in <script url> [REDACTED]` | entry URL matches; `<type>` ∈ the frozen 7; the redacted context (marker present) verbatim in the captured excerpt → **`suspected` only** |
+| `browser_dom_xss_signal` | MEDIUM (CWE-79) | `browser: dom-xss <pattern_id> in <page url>` | frozen pattern id (5 sinks × 4 sources); matched snippet verbatim in the rendered-HTML excerpt |
+| `browser_third_party_script` | INFO | `browser: third-party script <script url> on <page url>` | off-origin; the `<script src>` reference verbatim in the page excerpt resolves to the claimed URL. **Reported from the HTML, never fetched** |
+| `browser_form_discovered` | INFO | `browser: form <method> <action> on <page url>` | form snippet verbatim in the rendered HTML and re-parsed to the claimed method/action; field **names** only |
+| `browser_out_of_scope_request` | INFO | `browser: out-of-scope request <url> from <page url>` | recorded block line carries the URL and the page URL verbatim |
+| `browser_host_paused` | INFO | `browser: host paused <host> from <page url>` | recorded pause line carries the host and the page URL verbatim |
+| `browser_out_of_scope_websocket` | INFO | `browser: out-of-scope websocket <url> from <page url>` | recorded close line carries the URL (its host) and the page URL verbatim |
+
+INFO findings are normalised to `INFORMATIONAL` by the collector; under
+`--compliance` the browser kinds resolve to kind `other` → `control_id: null`
++ `findings_without_control`. Evidence per finding: the redacted context
+(secrets), the rendered-HTML window (DOM-XSS / form / third-party) or the
+recorded block line (operational records); the pre-flight and bundle downloads
+ride the §H.4 traffic capture. Cookie names and console errors (bounded,
+200-char clip) are in `meta`.
+
+**Secret-in-JS handling (§K.4 summary).** The secret **value is never stored**:
+the finding carries a redacted context string in which every secret value in
+the surrounding line is replaced by `[REDACTED]` (then run through the store's
+own redact rules and clipped to 200 chars). The gate verifies (a) the entry's
+request URL, (b) the `secret_type` against the frozen set, (c) that the
+redacted context — marker included — appears verbatim in the captured script
+excerpt. All three pass → admitted at **`suspected`** with the reason "…the
+secret value is not stored (§G.1) and cannot be independently confirmed from
+redacted evidence — inspect the bundle yourself". A secret-in-JS finding can
+**never** be `confirmed`: no `core/verification.py` criterion can promote it
+and a mocked LLM "confirmed" verdict cannot change the hint. Inline `<script>`
+blocks and same-origin bundles are both scanned; cross-origin `<script src>`
+references are reported but never downloaded.
+
+**CDN scope limitation (§K.7 amendment A).** SPAs that load JavaScript from a
+CDN: the route handler aborts out-of-scope subresources by design. To render
+such pages the operator must add the CDN hostnames to `agentic.allow_hosts`
+(or `authorization.scope`). Without that the page loads, but CDN-hosted
+frameworks will not execute and the rendered DOM will be empty. This is
+deliberate — the tool does not follow an app's dependencies into arbitrary
+third-party origins without operator authorisation — and the
+`browser_third_party_script` finding surfaces which CDN was blocked.
+
+**Read-only vs out of scope (what the tool will not do).** No form submission,
+no clicking, no typing, no credential entry, no `page.evaluate` of the tool's
+own, no stored-XSS / interaction testing, no screenshots, no WebSocket frame
+inspection, no response bodies beyond the bounded excerpts (400-char evidence
+windows, 512-char store cap), cookie names only, bounded secret scanning
+(20 hits per call, 25 bundles, 1 MiB per bundle). A heuristic caveat: the form
+scan is a regex over the rendered HTML, so a `<form …>` literal inside an
+inline script's text can be reported in addition to the real DOM form — both
+are INFO and `suspected` only.
+
+**Run with it.** `--agentic --modules browser` on a JS-rendered page: the
+planner schedules `browser:render`, the gate admits the findings as
+`suspected`, they reach the run record, the JSON report and the coverage
+ledger (`module="browser"`, `action_kind="render"`), `agentic_usage` is
+populated, and `--agentic-replay` reproduces the run with no provider call and
+no target request.
+
+**Tests.** `agentic/tests/test_browser_tool.py` (pure extractors, validation,
+every refusal and error code, the route/websocket/console handlers, the
+deadline, the gate for all seven types incl. fabricated/tampered claims, the
+registry / profile / CLI wiring, and four real-Chromium tests that skip
+without Playwright); the loopback e2e
+`agentic/tests/test_agentic_e2e.py::test_phase6_browser_render_end_to_end_on_loopback`;
+`tests/test_browser_byte_identical.py`.
+
+**Byte-identical check (`--agentic` off, `--compliance` off).** Baseline is a
+real detached checkout of the Phase 5 tag:
+`git worktree add --detach <tmp>/baseline v2.1.3-agentic-phase5` (`caccbde`),
+same argv and the same fixed loopback target as §13.12
+(`--modules headers,info,crypto --threads 1 --delay 0 --json --sarif --markdown`).
+Differing fields are enumerated first; zeroing only wall-clock fields — JSON
+`timestamp` / `generated_at` / `summary.module_stats.*.seconds` / the
+connection latencies and SARIF `runs[0].invocations[0].endTimeUtc`, plus the one
+generated-timestamp line in HTML and in Markdown — the four reports are
+identical: **0 non-timing diffs**, and `agenticUsage`, `compliance` and every
+`browser_*` finding/module marker are absent from both trees. With `--agentic`
+off no browser code is imported or run and `--modules browser` is the existing
+"Unknown modules" error.

@@ -522,3 +522,208 @@ def test_phase4_tools_end_to_end_and_a_discovered_subdomain_stays_out_of_scope(
             assert len(target.requests) == target_before, "a replay makes no target request"
             assert record_path.read_bytes() == record_before
 
+
+# ── Phase 6 (6b): the read-only browser tool end to end on loopback ──────────
+
+BROWSER_SECRET = "abcd1234abcd1234abcd"
+BROWSER_TEMPLATE = (
+    '<form action="/submit" method="post"><input name="q"></form>'
+    "<span>el.innerHTML = location.hash;</span>"
+)
+BROWSER_BUNDLE = (
+    f"window.tpl = '{BROWSER_TEMPLATE}';\n"
+    f"window.cfg = {{ api_key: '{BROWSER_SECRET}' }};\n"
+).encode("utf-8")
+BROWSER_SPA = (
+    b"<!doctype html><html><body><div id='root'></div>"
+    b"<script src='/app.js'></script>"
+    b"<script>document.getElementById('root').innerHTML = window.tpl;</script>"
+    b"</body></html>"
+)
+
+
+class _BrowserTargetHandler(BaseHTTPRequestHandler):
+    """A deterministic SPA: the form and the DOM sink exist only after JS ran."""
+
+    protocol_version = "HTTP/1.1"
+
+    def _respond(self, body, content_type):
+        self.send_response_only(200)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Server", "e2e-browser")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):                                    # noqa: N802 - http.server API
+        self.server.requests.append(("GET", self.path))
+        if self.path.split("?")[0] == "/app.js":
+            self._respond(BROWSER_BUNDLE, "application/javascript")
+        else:
+            self._respond(BROWSER_SPA, "text/html")
+
+    def do_HEAD(self):                                   # noqa: N802 - http.server API
+        self.server.requests.append(("HEAD", self.path))
+        self._respond(b"", "text/html")
+
+    def log_message(self, *_args):
+        pass
+
+
+def _chromium_ready():
+    """True when Playwright + a Chromium build can actually launch here (§K.5)."""
+    try:
+        from playwright.sync_api import sync_playwright
+        with sync_playwright() as playwright:
+            browser = playwright.chromium.launch(headless=True)
+            browser.close()
+        return True
+    except Exception:
+        return False
+
+
+CHROMIUM_READY = _chromium_ready()
+needs_chromium = pytest.mark.skipif(not CHROMIUM_READY,
+                                    reason="playwright chromium is not installed (§K.5)")
+
+
+def _browser_step(target_url):
+    return {"step": 1, "tool": "browser",
+            "inputs": {"url": target_url + "/", "action_kind": "render"},
+            "side_effect": "read_only", "rationale": "render the SPA", "depends_on": []}
+
+
+def _evidence(out_dir, run_id, eid):
+    path = out_dir / ".agentic" / "evidence" / run_id / (eid + ".json")
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def _browser_finding(findings, prefix):
+    for finding in findings:
+        if str(finding.get("title", "")).startswith(prefix):
+            return finding
+    raise AssertionError(f"no finding titled {prefix!r}: {[f.get('title') for f in findings]}")
+
+
+@needs_chromium
+def test_phase6_browser_render_end_to_end_on_loopback(tmp_path, monkeypatch, capsys):
+    """§K / 6b: one ``browser:render`` step against a JS-rendered SPA.
+
+    The planner schedules ``browser:render``; the tool renders the SPA in
+    headless Chromium, collects the JS-rendered form, the DOM-XSS signal and
+    the secret in the same-origin bundle; the gate admits all three as
+    ``suspected``; they reach the run record, the JSON report and the coverage
+    ledger.
+    """
+    out_dir = tmp_path / "out"
+    monkeypatch.setattr(awptf_main, "_output_dir", lambda: str(out_dir))
+    monkeypatch.setenv("AGENTIC_E2E_KEY", "e2e-test-key")
+
+    with _serve(_BrowserTargetHandler) as (target, target_url):
+        with _serve(_LLMHandler, plan_step=_browser_step(target_url)) as (llm, llm_url):
+            profile = _profile(tmp_path, llm_url)
+            code = _run(["--url", target_url + "/", "--modules", "browser", "--json",
+                         "--threads", "1", "--delay", "0",
+                         "-o", str(tmp_path / "report"),
+                         "--agentic", "--agentic-profile", profile], monkeypatch, capsys)
+
+            # ── the run completed: 2 provider turns, no native findings ──────
+            assert code == 0, "a suspected finding never fails --fail-on"
+            assert len(llm.requests) == 2
+            report = json.loads((tmp_path / "report.json").read_text(encoding="utf-8"))
+            assert report["agentic_usage"]["llm_calls"] == 2
+            prompt, completion = LLM_PROMPT_TOKENS * 2, LLM_COMPLETION_TOKENS * 2
+            assert report["agentic_usage"]["total_tokens"] == prompt + completion
+
+            record_path = next((out_dir / ".agentic" / "runs").glob("*.json"))
+            record = json.loads(record_path.read_text(encoding="utf-8"))
+            run_id = record["run_id"]
+            assert record["stop_reason"] == "goal_proven"
+
+            # ── the browser:render step ran and reported ok ──────────────────
+            calls = record["tool_calls"]
+            assert [c["tool"] for c in calls] == ["browser"]
+            assert calls[0]["status"] == "ok" and calls[0]["error"] is None
+            admitted = calls[0]["findings_admitted"]
+            assert len(admitted) == 3 and calls[0]["findings_dropped"] == []
+            titles = sorted(str(entry["title"]).split(":")[0] for entry in admitted)
+            assert titles == ["DOM XSS pattern in rendered page",
+                              "Form in rendered DOM", "Hard-coded secret in JavaScript"]
+
+            # ── the gate admitted all three, as suspected only ───────────────
+            summary = record["findings_summary"]
+            assert summary["modules"]["browser"]["admitted"] == 3
+            assert summary["dropped"] == 0
+            assert summary["verification"]["suspected"] == 3
+            assert summary["verification"].get("confirmed", 0) == 0
+
+            agentic_findings = [f for f in report["findings"]
+                                if f.get("source") == "agentic"]
+            assert len(agentic_findings) == 3
+            for finding in agentic_findings:
+                assert finding["module"] == "browser"
+                assert finding["verification_status"] == "suspected"
+                assert finding["verification_reason"].startswith("browser extractor:")
+                assert finding["agentic_run_id"] == run_id
+                assert finding["evidence_ref"]
+            assert BROWSER_SECRET not in json.dumps(report)
+            assert BROWSER_SECRET not in json.dumps(calls)
+
+            # ── the form's evidence_ref is the *rendered* HTML excerpt ───────
+            form = _browser_finding(agentic_findings, "Form in rendered DOM:")
+            form_entry = _evidence(out_dir, run_id, form["evidence_ref"])
+            assert form_entry["request"]["url"] == target_url + "/"
+            assert '<form action="/submit" method="post">' in \
+                form_entry["response"]["body_excerpt"]
+
+            # ── the DOM-XSS evidence is the rendered snippet's window ────────
+            dom = _browser_finding(agentic_findings, "DOM XSS pattern in rendered page:")
+            dom_entry = _evidence(out_dir, run_id, dom["evidence_ref"])
+            assert dom_entry["request"]["url"] == target_url + "/"
+            assert "innerHTML = location.hash;" in dom_entry["response"]["body_excerpt"]
+
+            # ── the secret's evidence_ref is the redacted context ────────────
+            secret = _browser_finding(agentic_findings,
+                                      "Hard-coded secret in JavaScript:")
+            secret_entry = _evidence(out_dir, run_id, secret["evidence_ref"])
+            assert secret_entry["request"]["url"] == target_url + "/app.js"
+            secret_body = secret_entry["response"]["body_excerpt"]
+            assert "[REDACTED]" in secret_body
+            assert BROWSER_SECRET not in secret_body
+
+            # ── the raw (pre-JS) page capture has no form element ────────────
+            traffic = calls[0]["result"]["meta"]["traffic_refs"]
+            page_traffic = [_evidence(out_dir, run_id, ref) for ref in traffic]
+            page_traffic = [entry for entry in page_traffic
+                            if entry["request"]["url"] == target_url + "/"]
+            assert page_traffic, "the pre-flight page capture is in the traffic refs"
+            assert all('<form action="/submit"' not in entry["response"]["body_excerpt"]
+                       for entry in page_traffic)
+            assert any("document.getElementById('root').innerHTML = window.tpl;" in
+                       entry["response"]["body_excerpt"] for entry in page_traffic), \
+                "the pre-flight capture holds the raw, non-JS page"
+
+            # ── the coverage ledger carries the browser:render row ───────────
+            ledger = json.loads((out_dir / ".agentic" / "coverage"
+                                 / f"{run_id}.json").read_text(encoding="utf-8"))
+            rows = [row for asset in ledger["assets"] for row in asset["modules_run"]
+                    if row["module"] == "browser"]
+            assert len(rows) == 1
+            assert rows[0]["action_kind"] == "render" and rows[0]["status"] == "ok"
+            assert rows[0]["finding_count"] == 3 and rows[0]["evidence_refs"]
+            rendered_asset = next(asset for asset in ledger["assets"]
+                                  if asset["url"] == target_url + "/")
+            assert rendered_asset["modules_run"][0]["module"] == "browser"
+
+            # ── replay: no provider call, no target request, nothing rewritten ─
+            record_before = record_path.read_bytes()
+            target_before, llm_before = len(target.requests), len(llm.requests)
+            replay_code = _run(["--url", target_url + "/", "--modules", "browser",
+                                "--agentic", "--agentic-profile", profile,
+                                "--agentic-replay", run_id], monkeypatch, capsys)
+
+            assert replay_code == 0, "the recorded browser run replays cleanly"
+            assert len(llm.requests) == llm_before, "a replay makes no provider call"
+            assert len(target.requests) == target_before, "a replay makes no target request"
+            assert record_path.read_bytes() == record_before
+

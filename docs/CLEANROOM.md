@@ -1,13 +1,33 @@
 # Clean-room attestation
 
 **Scope:** AWPTF v2.1.3 hybrid platform, Layer 2 (agentic plane) and Layer 3
-(compliance), Phases 1–5 — `agentic/`, `core/scope.py`, the additive agentic
+(compliance), Phases 1–6 — `agentic/`, `core/scope.py`, the additive agentic
 hooks in `main.py`, `automation/profile_loader.py`, `reporter/sarif_reporter.py`,
 the `agentic:` block in `config.yaml` and the tests under `agentic/tests/`;
-and, for Phase 5, `compliance/` (including `compliance/catalogs/*.yaml`), the
+for Phase 5, `compliance/` (including `compliance/catalogs/*.yaml`), the
 `compliance:` block in `config.yaml`, the additive `--compliance` wiring in
 `main.py`, the additive compliance block in `reporter/*`, and the tests under
-`compliance/tests/` and `tests/test_compliance_*.py`.
+`compliance/tests/` and `tests/test_compliance_*.py`; and, for Phase 6,
+`agentic/tools/browser_tool.py`, the `browser` gate class and its extractors in
+`agentic/anti_hallucination.py`, the five `browser_*` keys in
+`agentic/profile.py` / `config.yaml`, the `PHASE6_TOOLS` wiring in
+`agentic/tool_registry.py` and `main.py`, `agentic/tests/test_browser_tool.py`,
+the Phase 6 loopback e2e in `agentic/tests/test_agentic_e2e.py`, and
+`tests/test_browser_byte_identical.py`.
+
+**Third-party library (Phase 6) — imported, never vendored.** The `browser`
+tool drives headless Chromium through **Playwright** (`playwright`, the Python
+package and its Chromium build), an external open-source library distributed
+under the Apache License 2.0. Playwright is **not** copied, modified or
+vendored into this repository: it is an optional runtime dependency, imported
+lazily at use time (`from playwright.sync_api import sync_playwright`), not
+listed in `requirements.txt`, and its absence degrades gracefully
+(`error="browser_not_installed"`, the run continues). No Playwright source,
+test, example or documentation text is reproduced here. Everything the tool
+*does* with it — the host-policy route handler, the WebSocket scope handler,
+the cookie seeding, the extractors, the frozen secret and DOM-XSS tables, the
+finding types and the gate verification — is original code written for this
+project and listed below with its public origin where a pattern applies.
 
 **Author:** the AWPTF implementation (this change set).
 **Date:** 2026-12-28.
@@ -27,7 +47,14 @@ the data model, finding-kind vocabulary, catalog parser/validator, mapping
 engine and report block (`compliance/`), the three built-in catalogs
 (`compliance/catalogs/*.yaml`), the `--compliance` / `--compliance-catalog` CLI
 and `config.yaml` `compliance:` block, and the additive compliance block in the
-four reporters.
+four reporters; Phase 6 — extended to cover the read-only Playwright `browser`
+tool: `agentic/tools/browser_tool.py` (pre-flight, route and WebSocket
+handlers, cookie seeding, the frozen `SECRET_PATTERNS` / `DOM_XSS_PATTERNS`
+tables, the seven finding types), the `browser` gate class in
+`agentic/anti_hallucination.py` (claim parsing + verbatim verification, the
+secret-in-JS redacted-context rule), the registry / profile / CLI wiring, the
+unit tests, the loopback e2e and the byte-identical check — with Playwright
+itself an external Apache-2.0 dependency that is imported, not vendored.
 
 ## Attestation
 
@@ -63,6 +90,9 @@ implementation, work stops and the operator is asked (docs/AGENTIC_DESIGN.md
 | Marking target-derived text as untrusted data with explicit delimiters in a model prompt | `agentic/planner.py`, `agentic/evaluator.py` | prompt-injection mitigation guidance (OWASP Top 10 for LLM Applications, LLM01: delimiting and labelling untrusted input) |
 | Cooperative cancellation by signal flag (finish the in-flight operation, then stop) | `agentic/orchestrator.py` | standard POSIX signal-handling / graceful-shutdown pattern |
 | Schema-validated, retried model output (reject, feed the errors back once, then fail closed) | `agentic/planner.py`, `agentic/evaluator.py` | common structured-output validation pattern (schema validation with a bounded retry) |
+| Gating every browser subresource request against the host policy before it is sent (request interception) | `agentic/tools/browser_tool.py` (`_Call.decide`, `_Call._on_route`) | standard egress-proxy / request-interception practice; `page.route` is a public API of the Apache-2.0 Playwright library (imported, not vendored) |
+| Closing an out-of-scope WebSocket on creation | `agentic/tools/browser_tool.py` (`_Call._on_websocket`) | standard deny-by-default egress policy for WebSocket upgrades; `context.on("websocket")` is a public Playwright API |
+| Reporting a detected secret's location while masking the value (`[REDACTED]` + surrounding context, never the credential) | `agentic/tools/browser_tool.py` (`_mask_secrets`, `_secret_context`) | standard secret-scanning redaction practice (report the finding, never echo the credential) |
 
 ## Provenance of the design document
 
@@ -143,3 +173,24 @@ and the public sources above. It is not derived from any vendor document.
   the mapping logic is a fixed catalog lookup (no LLM, no inference, no
   network), and the built-in content was checked against the public framework
   structures (control ids and titles) when the catalogs were authored.
+* Phase 6 adds `agentic/tools/browser_tool.py`, the `browser` gate class and its
+  seven extractors/parsers in `agentic/anti_hallucination.py`, the `browser`
+  entries in `agentic/classify_action.py` / `agentic/plan.py`, the five
+  `browser_*` keys in `agentic/profile.py` and `config.yaml`, `PHASE6_TOOLS` /
+  `build_phase6_tool` in `agentic/tool_registry.py`, the additive
+  `_valid_module_names` / `_agentic_tool_options` wiring in `main.py`,
+  `agentic/tests/test_browser_tool.py`, the Phase 6 loopback e2e in
+  `agentic/tests/test_agentic_e2e.py` and `tests/test_browser_byte_identical.py`;
+  `modules/`, `core/verification.py`, `core/result_collector.py`,
+  `core/scanner_engine.py`, `reporter/*` and `.github/workflows/ci.yml` are
+  unchanged. **Playwright is an external, optional, Apache-2.0 dependency that is
+  imported lazily, never vendored** (not in `requirements.txt`); the frozen
+  secret table (7 pattern types) and DOM-XSS table (5 sinks × 4 sources) are
+  original patterns written for this project, not copied from any scanner's rule
+  set. With `--agentic` off and `--compliance` off the JSON, SARIF, HTML and
+  Markdown reports are byte-identical to the Phase 5 tag
+  `v2.1.3-agentic-phase5` (`caccbde`) after normalising wall-clock fields only —
+  verified against a real `git worktree add --detach` checkout (differing fields
+  enumerated first; 0 non-timing diffs; `agenticUsage`, `compliance` and every
+  `browser_*` marker absent from both trees). No browser code is imported or run
+  with `--agentic` off.

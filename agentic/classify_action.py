@@ -63,6 +63,10 @@ _POLICY: Dict[Tuple[str, str], Classification] = {
     # vuln_lookup (Phase 4, §I.4, 4c): offline lookup in the local operator DB —
     # no outbound request of any kind.
     ("vuln_lookup", "lookup"):   "read_only",
+    # browser (Phase 6, §K.1): headless render + DOM/JS/network inspection only.
+    # Read-only by construction: no form submission, no clicking, no typing; the
+    # route handler aborts every out-of-scope request before it is sent (§K.2).
+    ("browser", "render"):       "read_only",
 }
 
 

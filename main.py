@@ -71,7 +71,7 @@ from agentic.evidence_store import EvidenceStore
 from agentic.llm_client     import LLMConfig, LLMConfigError, OpenAICompatibleClient
 from agentic.orchestrator   import Orchestrator, ReplayClientAdapter, replay_registry
 from agentic.planner        import DEFAULT_GOAL as AGENTIC_GOAL
-from agentic.tool_registry  import PHASE4_TOOLS, ToolRegistry
+from agentic.tool_registry  import PHASE4_TOOLS, PHASE6_TOOLS, ToolRegistry
 
 log = get_logger(__name__)
 
@@ -812,7 +812,8 @@ def enabled_modules(cfg=None) -> list:
 def _valid_module_names(agentic: bool = False) -> list:
     """Names accepted in ``--modules``: the native modules, plus the Phase 4
     reconnaissance tools **only** with ``--agentic`` on (§I.4)."""
-    return list(ALL_MODULES) + (list(PHASE4_TOOLS) if agentic else [])
+    return list(ALL_MODULES) + ((list(PHASE4_TOOLS) + list(PHASE6_TOOLS))
+                                if agentic else [])
 
 
 def _resolve_module_list(text: str, *, agentic: bool = False) -> list:
@@ -1144,26 +1145,33 @@ def _agentic_modules(args: argparse.Namespace) -> list:
 
 
 def _agentic_tool_options(profile: AgenticProfile) -> dict:
-    """Profile options for the Phase 4 reconnaissance tools (§I.4, §I.6)."""
+    """Profile options for the Phase 4 / Phase 6 tools (§I.4, §I.6, §K.6)."""
     return {
         "nmap_path": profile.nmap_path,
         "subfinder_path": profile.subfinder_path,
         "vuln_db_path": profile.vuln_db_path,
         "subdomain_cap": profile.subdomain_cap,
         "subdomain_dns_fallback": profile.subdomain_dns_fallback,
+        # Phase 6 browser tool options (§K.6).
+        "browser_timeout": profile.browser_timeout,
+        "browser_page_timeout": profile.browser_page_timeout,
+        "browser_networkidle_timeout": profile.browser_networkidle_timeout,
+        "browser_js_bundle_cap": profile.browser_js_bundle_cap,
+        "browser_network_cap": profile.browser_network_cap,
     }
 
 
 def _agentic_registry(args: argparse.Namespace) -> ToolRegistry:
     """The agentic tool registry: the enabled modules **plus** any enabled
-    Phase 4 reconnaissance tool (§E, §I.4).
+    Phase 4 / Phase 6 tool (§E, §I.4, §K.1).
 
     The four Phase 4 tools (``nmap``, ``subdomains``, ``server_analysis``,
-    ``vuln_lookup``) are agentic-only: they are accepted here only because this
-    registry is built for an agentic run, and only when named in the run's
-    enabled module set (``--modules``). Their options come from the effective
-    profile (``nmap_path``, ``subfinder_path``, ``vuln_db_path``,
-    ``subdomain_cap``, ``subdomain_dns_fallback``).
+    ``vuln_lookup``) and the Phase 6 read-only ``browser`` tool are agentic-only:
+    they are accepted here only because this registry is built for an agentic
+    run, and only when named in the run's enabled module set (``--modules``).
+    Their options come from the effective profile (``nmap_path``,
+    ``subfinder_path``, ``vuln_db_path``, ``subdomain_cap``,
+    ``subdomain_dns_fallback``, and the five ``browser_*`` keys).
     """
     profile = getattr(args, "_agentic_profile", None) or AgenticProfile()
     return ToolRegistry(_agentic_modules(args), agentic_tools=True,

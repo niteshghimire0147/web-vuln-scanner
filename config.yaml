@@ -90,6 +90,16 @@ agentic:
   # reconnaissance tools (null = the binary name on PATH: "nmap" / "subfinder").
   nmap_path: null
   subfinder_path: null
+  # Phase 6 — Playwright browser tool (§K.6). Playwright is an OPTIONAL
+  # dependency: without it (`pip install playwright && playwright install
+  # chromium`) the `browser` tool returns error="browser_not_installed" and the
+  # run continues. The `browser` module is agentic-only: `--agentic --modules
+  # browser`. Read-only: no form submission, no clicking, no typing.
+  browser_timeout: 60             # tool per-call cap (s); effective bound = min(this, tool_timeout_seconds)
+  browser_page_timeout: 30        # page.goto navigation timeout (s) -> page_load_timeout
+  browser_networkidle_timeout: 15 # networkidle wait bound (s); expiry is not an error
+  browser_js_bundle_cap: 1048576  # bytes scanned per same-origin JS bundle (1 MiB)
+  browser_network_cap: 100        # requests recorded by the route handler (scope is never capped)
 
 rate_limit:
   enabled: true                   # observe server restrictions and back off politely

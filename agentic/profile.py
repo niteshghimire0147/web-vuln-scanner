@@ -60,6 +60,13 @@ DEFAULT_API_KEY_ENV = "AGENTIC_API_KEY"
 # Phase 4 reconnaissance defaults (docs §I.4, §I.6).
 DEFAULT_SUBDOMAIN_CAP = 50
 DEFAULT_SUBDOMAIN_DNS_FALLBACK = True
+# Phase 6 browser tool defaults (docs §K.6).
+DEFAULT_BROWSER_TIMEOUT = 60
+DEFAULT_BROWSER_PAGE_TIMEOUT = 30
+DEFAULT_BROWSER_NETWORKIDLE_TIMEOUT = 15
+DEFAULT_BROWSER_JS_BUNDLE_CAP = 1024 * 1024
+DEFAULT_BROWSER_NETWORK_CAP = 100
+_BROWSER_JS_BUNDLE_CAP_MAX = 16 * 1024 * 1024
 
 _MAX_SECONDS = 24 * 60 * 60
 _MAX_TOKENS = 1000000000
@@ -74,6 +81,9 @@ _ALLOWED_KEYS = {
     # Phase 4 reconnaissance keys (§I.6): additive, data-only.
     "vuln_db_path", "subdomain_cap", "subdomain_dns_fallback",
     "nmap_path", "subfinder_path",
+    # Phase 6 browser tool keys (§K.6): additive, data-only.
+    "browser_timeout", "browser_page_timeout", "browser_networkidle_timeout",
+    "browser_js_bundle_cap", "browser_network_cap",
 }
 
 # Price-table keys (agentic.pricing). Operator-configured only: an absent or
@@ -109,6 +119,12 @@ class AgenticProfile:
     subdomain_dns_fallback: bool = DEFAULT_SUBDOMAIN_DNS_FALLBACK
     nmap_path: Optional[str] = None                   # nmap binary (None = "nmap" on PATH)
     subfinder_path: Optional[str] = None              # subfinder binary (None = PATH)
+    # Phase 6 browser tool keys (§K.6): additive, data-only.
+    browser_timeout: int = DEFAULT_BROWSER_TIMEOUT
+    browser_page_timeout: int = DEFAULT_BROWSER_PAGE_TIMEOUT
+    browser_networkidle_timeout: int = DEFAULT_BROWSER_NETWORKIDLE_TIMEOUT
+    browser_js_bundle_cap: int = DEFAULT_BROWSER_JS_BUNDLE_CAP
+    browser_network_cap: int = DEFAULT_BROWSER_NETWORK_CAP
 
 
 def _reject_forbidden(obj: Any, path: str = "agentic") -> None:
@@ -268,6 +284,23 @@ def parse_agentic_profile(data: Any) -> AgenticProfile:
         if not isinstance(value, bool):
             raise ProfileError("subdomain_dns_fallback must be true or false")
         profile.subdomain_dns_fallback = value
+    # Phase 6 browser tool keys (§K.6): additive, validated ranges.
+    if "browser_timeout" in data:
+        profile.browser_timeout = _strict_int(
+            data["browser_timeout"], "browser_timeout", 1, 600)
+    if "browser_page_timeout" in data:
+        profile.browser_page_timeout = _strict_int(
+            data["browser_page_timeout"], "browser_page_timeout", 1, 300)
+    if "browser_networkidle_timeout" in data:
+        profile.browser_networkidle_timeout = _strict_int(
+            data["browser_networkidle_timeout"], "browser_networkidle_timeout", 1, 120)
+    if "browser_js_bundle_cap" in data:
+        profile.browser_js_bundle_cap = _strict_int(
+            data["browser_js_bundle_cap"], "browser_js_bundle_cap", 1024,
+            _BROWSER_JS_BUNDLE_CAP_MAX)
+    if "browser_network_cap" in data:
+        profile.browser_network_cap = _strict_int(
+            data["browser_network_cap"], "browser_network_cap", 1, 1000)
     return profile
 
 

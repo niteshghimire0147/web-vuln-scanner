@@ -135,7 +135,11 @@ def test_phase4_tool_names_are_accepted_in_modules_only_with_agentic():
 def test_the_valid_module_set_is_unchanged_with_agentic_off():
     assert awptf_main._valid_module_names() == list(awptf_main.ALL_MODULES)
     with_agentic = awptf_main._valid_module_names(agentic=True)
-    assert with_agentic == list(awptf_main.ALL_MODULES) + list(PHASE4_TOOLS)
+    # Phase 6 adds the agentic-only ``browser`` tool to the agentic set (§K.1).
+    assert with_agentic == (list(awptf_main.ALL_MODULES) + list(PHASE4_TOOLS)
+                            + list(awptf_main.PHASE6_TOOLS))
+    assert "browser" in awptf_main.PHASE6_TOOLS
+    assert "browser" not in awptf_main._valid_module_names()
 
 
 # ── profile validation for the Phase 4 keys ──────────────────────────────────

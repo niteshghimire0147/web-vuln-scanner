@@ -54,6 +54,18 @@ Extractors (``EXTRACTORS``) — one per finding class (docs §I.1):
   (Phase 4, §I.4, batch 4c), verified against the recorded lookup line: the CVE
   id and the version must both appear in it (so a match stays ``suspected``,
   never ``confirmed``);
+* ``browser`` — a fixed parse of the ``browser`` tool's claim lines (Phase 6,
+  §K.3): ``browser: secret <type> in <script url> [REDACTED]`` (the redacted
+  context string — which contains the ``[REDACTED]`` marker — must appear
+  verbatim in the captured script excerpt for that URL; **``suspected`` at most,
+  never ``confirmed``** — the value is not stored, §K.4),
+  ``browser: third-party script <script url> on <page url>``,
+  ``browser: dom-xss <pattern_id> in <page url>``,
+  ``browser: form <method> <action> on <page url>``,
+  ``browser: out-of-scope request <url> from <page url>``,
+  ``browser: host paused <host> from <page url>`` and
+  ``browser: out-of-scope websocket <url> from <page url>`` — each verified
+  against the recorded excerpt or block line;
 * ``generic`` — the finding's ``evidence`` field must appear verbatim in the
   captured response body. Also the fallback when a ``header`` / ``crypto`` /
   ``info`` / ``nmap`` / ``subdomains`` / ``server_analysis`` / ``vuln_lookup``
@@ -74,10 +86,12 @@ import re
 import xml.etree.ElementTree as ET     # nosec B405
 from dataclasses import dataclass
 from typing import Any, Dict, List, Literal, Optional, Tuple
-from urllib.parse import urlsplit
+from urllib.parse import urljoin, urlsplit
 
 from agentic.evidence_store import (EXCERPT_CAP, HEADERS_SCOPE_ALLOWLIST,
                                     HEADERS_SCOPE_COMPLETE, RESPONSE_HEADER_RETENTION)
+from agentic.tools.browser_tool import (DOM_XSS_PATTERN_IDS, SECRET_TYPES,
+                                        parse_form_tag)
 from modules.false_positive_filter import FalsePositiveFilter
 
 VerificationHint = Literal["suspected", "unverified"]
@@ -89,11 +103,11 @@ UNVERIFIED: VerificationHint = "unverified"
 # Finding classes (see ``finding_class``).
 EXTRACTORS: Tuple[str, ...] = ("sqli", "xss", "header", "crypto", "info", "nmap",
                                "subdomains", "server_analysis", "vuln_lookup",
-                               "generic")
+                               "browser", "generic")
 
-# Classes whose claim is parsed out of the finding's ``evidence`` text (§I.1, §I.4).
+# Classes whose claim is parsed out of the finding's ``evidence`` text (§I.1, §I.4, §K.3).
 _CLAIM_CLASSES: Tuple[str, ...] = ("header", "crypto", "info", "nmap", "subdomains",
-                                   "server_analysis", "vuln_lookup")
+                                   "server_analysis", "vuln_lookup", "browser")
 
 # Module tag -> finding class. A module not listed here falls through to the
 # CWE / title heuristics and then to ``generic``.
@@ -101,6 +115,7 @@ _MODULE_CLASSES: Dict[str, str] = {
     "sqli": "sqli", "xss": "xss", "headers": "header", "header": "header",
     "crypto": "crypto", "info": "info", "nmap": "nmap", "subdomains": "subdomains",
     "server_analysis": "server_analysis", "vuln_lookup": "vuln_lookup",
+    "browser": "browser",
 }
 
 # Same default parameters the native path uses (modules/false_positive_filter.py).
@@ -396,6 +411,58 @@ def _parse_vuln_lookup_claim(evidence: Any) -> Optional[Dict[str, Any]]:
     return {"cve": match.group("cve").upper(), "version": match.group("version")}
 
 
+_BROWSER_SECRET_RE = re.compile(
+    r"^browser: secret (?P<secret_type>[a-z0-9-]+) in (?P<url>\S+) \[REDACTED\]$")
+_BROWSER_THIRD_PARTY_RE = re.compile(
+    r"^browser: third-party script (?P<script_url>\S+) on (?P<page_url>\S+)$")
+_BROWSER_DOM_XSS_RE = re.compile(
+    r"^browser: dom-xss (?P<pattern_id>\S+) in (?P<page_url>\S+)$")
+_BROWSER_FORM_RE = re.compile(
+    r"^browser: form (?P<method>[A-Za-z]+) (?P<action>\S+) on (?P<page_url>\S+)$")
+_BROWSER_OUT_OF_SCOPE_RE = re.compile(
+    r"^browser: out-of-scope request (?P<url>\S+) from (?P<page_url>\S+)$")
+_BROWSER_PAUSED_RE = re.compile(
+    r"^browser: host paused (?P<host>\S+) from (?P<page_url>\S+)$")
+_BROWSER_WEBSOCKET_RE = re.compile(
+    r"^browser: out-of-scope websocket (?P<url>\S+) from (?P<page_url>\S+)$")
+
+
+def _parse_browser_claim(evidence: Any) -> Optional[Dict[str, Any]]:
+    """``browser`` claim from a browser-tool ``evidence`` line (§K.3)."""
+    text = evidence.strip() if isinstance(evidence, str) else ""
+    if not text:
+        return None
+    match = _BROWSER_SECRET_RE.match(text)
+    if match:
+        return {"kind": "secret", "secret_type": match.group("secret_type"),
+                "url": match.group("url")}
+    match = _BROWSER_THIRD_PARTY_RE.match(text)
+    if match:
+        return {"kind": "third_party_script", "script_url": match.group("script_url"),
+                "page_url": match.group("page_url")}
+    match = _BROWSER_DOM_XSS_RE.match(text)
+    if match:
+        return {"kind": "dom_xss", "pattern_id": match.group("pattern_id"),
+                "page_url": match.group("page_url")}
+    match = _BROWSER_FORM_RE.match(text)
+    if match:
+        return {"kind": "form", "method": match.group("method").lower(),
+                "action": match.group("action"), "page_url": match.group("page_url")}
+    match = _BROWSER_OUT_OF_SCOPE_RE.match(text)
+    if match:
+        return {"kind": "out_of_scope_request", "url": match.group("url"),
+                "page_url": match.group("page_url")}
+    match = _BROWSER_PAUSED_RE.match(text)
+    if match:
+        return {"kind": "host_paused", "host": match.group("host"),
+                "page_url": match.group("page_url")}
+    match = _BROWSER_WEBSOCKET_RE.match(text)
+    if match:
+        return {"kind": "out_of_scope_websocket", "url": match.group("url"),
+                "page_url": match.group("page_url")}
+    return None
+
+
 _CLAIM_PARSERS: Dict[str, Any] = {
     "header": _parse_header_claim,
     "crypto": _parse_crypto_claim,
@@ -404,6 +471,7 @@ _CLAIM_PARSERS: Dict[str, Any] = {
     "subdomains": _parse_subdomains_claim,
     "server_analysis": _parse_server_analysis_claim,
     "vuln_lookup": _parse_vuln_lookup_claim,
+    "browser": _parse_browser_claim,
 }
 
 
@@ -727,6 +795,124 @@ def _extract_vuln_lookup(finding: Dict[str, Any], entry: Any,
     return True, f"{cve} matched {version} in the recorded lookup line"
 
 
+#: The §K.4 reason: what the gate verified and what it cannot verify.
+_BROWSER_SECRET_REASON = (
+    "the redaction marker and its context were located verbatim in the captured "
+    "script excerpt; the secret value is not stored (§G.1) and cannot be "
+    "independently confirmed from redacted evidence — inspect the bundle yourself")
+
+
+def _extract_browser(finding: Dict[str, Any], entry: Any,
+                     claim: Dict[str, Any]) -> Tuple[bool, str]:
+    """``browser`` claim verified against the captured page / script excerpt (§K.3, §K.4)."""
+    kind = claim.get("kind")
+    body = _response_body(entry)
+    if not body:
+        return False, "no browser capture recorded in the evidence entry"
+    if kind == "secret":
+        return _extract_browser_secret(finding, entry, claim, body)
+    if kind in ("third_party_script", "dom_xss", "form"):
+        refusal = _require_url(claim.get("page_url", ""), entry)
+        if refusal:
+            return False, refusal
+        if kind == "third_party_script":
+            return _extract_browser_third_party(finding, claim, body)
+        if kind == "dom_xss":
+            return _extract_browser_dom_xss(finding, claim, body)
+        return _extract_browser_form(finding, claim, body)
+    refusal = _require_url(claim.get("page_url", ""), entry)
+    if refusal:
+        return False, refusal
+    if kind == "out_of_scope_request":
+        if claim["url"] not in body or claim["page_url"] not in body:
+            return False, ("the recorded block line does not carry the claimed request URL "
+                           "and page URL verbatim")
+        return True, f"the blocked out-of-scope request {claim['url']!r} is in the record"
+    if kind == "host_paused":
+        if claim["host"] not in body or claim["page_url"] not in body:
+            return False, ("the recorded pause line does not carry the claimed host and "
+                           "page URL verbatim")
+        return True, f"the paused host {claim['host']!r} is in the record"
+    if kind == "out_of_scope_websocket":
+        if claim["url"] not in body or claim["page_url"] not in body:
+            return False, ("the recorded close line does not carry the claimed WebSocket "
+                           "URL and page URL verbatim")
+        return True, f"the closed out-of-scope websocket {claim['url']!r} is in the record"
+    return False, f"unknown browser claim kind {kind!r}"
+
+
+def _extract_browser_secret(finding: Dict[str, Any], entry: Any, claim: Dict[str, Any],
+                            body: str) -> Tuple[bool, str]:
+    """Secret-in-JS: marker + context verbatim in the capture — ``suspected`` only (§K.4)."""
+    if claim["secret_type"] not in SECRET_TYPES:
+        return False, (f"secret type {claim['secret_type']!r} is not one of the frozen "
+                       "secret types")
+    refusal = _require_url(claim["url"], entry)
+    if refusal:
+        return False, refusal
+    context = finding.get("secret_context")
+    if not isinstance(context, str) or "[REDACTED]" not in context:
+        return False, ("the finding carries no redacted secret context — the claim "
+                       "cannot be verified")
+    if context not in body:
+        return False, ("the claimed secret context does not appear verbatim in the "
+                       "captured script excerpt")
+    return True, _BROWSER_SECRET_REASON
+
+
+def _extract_browser_third_party(finding: Dict[str, Any], claim: Dict[str, Any],
+                                 body: str) -> Tuple[bool, str]:
+    """Third-party script: the script reference verbatim in the captured page."""
+    script_url, page_url = claim["script_url"], claim["page_url"]
+    script_key, page_key = _url_key(script_url), _url_key(page_url)
+    if script_key is None or page_key is None:
+        return False, "the claimed script or page URL is not a valid URL"
+    if script_key[:2] == page_key[:2]:
+        return False, (f"claimed script {script_url!r} is same-origin with the page — "
+                       "not a third-party script")
+    raw = finding.get("script_src")
+    raw = raw if isinstance(raw, str) and raw else script_url
+    if raw not in body:
+        return False, ("the claimed script reference does not appear verbatim in the "
+                       "captured page excerpt")
+    if urljoin(page_url, raw) != script_url:
+        return False, (f"the captured reference {raw!r} does not resolve to the claimed "
+                       f"script URL {script_url!r}")
+    return True, f"third-party script {script_url!r} is referenced in the captured page"
+
+
+def _extract_browser_dom_xss(finding: Dict[str, Any], claim: Dict[str, Any],
+                             body: str) -> Tuple[bool, str]:
+    """DOM-XSS signal: a frozen pattern id and its snippet verbatim in the HTML."""
+    if claim["pattern_id"] not in DOM_XSS_PATTERN_IDS:
+        return False, f"pattern {claim['pattern_id']!r} is not in the frozen table"
+    snippet = finding.get("dom_pattern")
+    if not isinstance(snippet, str) or not snippet:
+        return False, "the finding carries no matched DOM-XSS snippet"
+    if snippet not in body:
+        return False, ("the claimed DOM-XSS snippet does not appear verbatim in the "
+                       "captured rendered-HTML excerpt")
+    return True, (f"DOM-XSS pattern {claim['pattern_id']!r} snippet appears verbatim in "
+                  "the captured rendered HTML")
+
+
+def _extract_browser_form(finding: Dict[str, Any], claim: Dict[str, Any],
+                          body: str) -> Tuple[bool, str]:
+    """Form: the form snippet verbatim in the HTML and re-parsed to the claim."""
+    snippet = finding.get("form_snippet")
+    if not isinstance(snippet, str) or not snippet:
+        return False, "the finding carries no form snippet"
+    if snippet not in body:
+        return False, ("the claimed form snippet does not appear verbatim in the "
+                       "captured rendered-HTML excerpt")
+    parsed = parse_form_tag(snippet, claim["page_url"])
+    if parsed["method"] != claim["method"] or parsed["action"] != claim["action"]:
+        return False, (f"the captured form is {parsed['method']} {parsed['action']!r}, "
+                       f"not {claim['method']} {claim['action']!r}")
+    return True, (f"form {claim['method']} {claim['action']!r} matches the captured "
+                  "rendered HTML")
+
+
 _EXTRACTORS: Dict[str, Any] = {
     "sqli": _extract_sqli,
     "xss": _extract_xss,
@@ -737,6 +923,7 @@ _EXTRACTORS: Dict[str, Any] = {
     "subdomains": _extract_subdomains,
     "server_analysis": _extract_server_analysis,
     "vuln_lookup": _extract_vuln_lookup,
+    "browser": _extract_browser,
     "generic": _extract_generic,
 }
 

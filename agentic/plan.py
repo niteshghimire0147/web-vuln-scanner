@@ -56,6 +56,8 @@ TOOL_ACTION_KINDS: Dict[str, Tuple[str, ...]] = {
     "subdomains": ("enumerate",),
     "server_analysis": ("get",),
     "vuln_lookup": ("lookup",),
+    # Phase 6 (§K.1): agentic-only, read-only browser render.
+    "browser":    ("render",),
 }
 
 _TOOL_DESCRIPTIONS: Dict[str, str] = {
@@ -76,6 +78,9 @@ _TOOL_DESCRIPTIONS: Dict[str, str] = {
                         "(agentic-only)"),
     "vuln_lookup": ("offline lookup of a product/version in the operator-supplied "
                     "CVE database (agentic-only, no network)"),
+    "browser": ("render one in-scope URL in headless Chromium and inspect the rendered "
+                "page — HTML, same-origin JS secrets, third-party scripts, DOM-XSS "
+                "signals, forms, cookie names (agentic-only, read-only, needs Playwright)"),
 }
 
 
