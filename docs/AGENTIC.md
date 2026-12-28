@@ -697,3 +697,62 @@ and the SARIF `runs[].invocations[].endTimeUtc` — the two JSON reports and the
 two SARIF documents are identical: **12 raw JSON leaves and 1 raw SARIF leaf
 differ (all wall-clock), 0 after normalisation**, 6 findings each, and
 `agenticUsage` is absent from both SARIF documents.
+
+### 13.13 Phase 5 — compliance layer (Layer 3; `compliance/`)
+
+**What it is.** A deterministic mapping of a run's findings onto the controls
+of a versioned, data-only catalog — no LLM, no network, no inference —
+plus the additive `compliance` block in the reports. Design authority:
+`docs/AGENTIC_DESIGN.md` §J; operator guide: `docs/COMPLIANCE.md`. It does
+**not** require `--agentic` and is **off by default** (no `--compliance` → no
+change to any report; byte-identical to `v2.1.3-agentic-phase4`).
+
+**CLI and config.**
+
+| flag / key | meaning |
+|---|---|
+| `--compliance <names\|all>` | frameworks to map: comma-separated names, or `all` = every loaded framework (built-ins in order, then operator catalogs sorted by slug) |
+| `--compliance-catalog <path>` | repeatable; loads an operator catalog (replaces the `config.yaml` list; a catalog replaces one with the same `framework` slug whole) |
+| `config.yaml` `compliance.catalog_paths: []` | operator catalogs loaded after the built-ins |
+
+Run-start validation (exit 2, before any target request): malformed catalog,
+unknown framework name, empty name list, or `all` with no catalog loaded
+(`no compliance catalogs loaded; supply --compliance-catalog or use built-in
+catalogs (available from Phase 5c)`). `--fail-on` is unchanged; compliance
+does not change the exit code of a scan.
+
+**Built-in catalogs** (`compliance/catalogs/*.yaml`, all `version:
+"0.1-proposed"` — a first-draft engineering mapping, **not reviewed by
+counsel**, "not legal advice" in the disclaimer, legal review required before
+commercial release):
+
+| `--compliance` name | effective_date | source | mapped controls |
+|---|---|---|---|
+| `eu_ai_act` | 2024-08-01 (entry into force) | Regulation (EU) 2024/1689 | `Art.9` (open_port, known_vulnerability), `Art.15` (13 kinds); Art.10/11/12/14/17 listed but unobservable by a web scan |
+| `nist_ai_rmf` | 2023-01-26 | NIST AI RMF 1.0 (NIST AI 100-1) | `GV.6`, `ME.2`, `ME.3`, `MG.1.3`; `MP.4` unobservable |
+| `iso_42001` | 2023-12-01 | ISO/IEC 42001:2023 | `8.3`, `8.4`, `9.1`; `6.1.2`, `6.1.4`, `9.2` unobservable |
+
+EU AI Act rationales state when the obligation becomes enforceable
+(2026-08-02 Annex III high-risk / 2027-08-02 Annex I).
+
+**Reports.** JSON top-level `compliance` (absent when off), SARIF
+`runs[0].properties.compliance` + `properties.compliance_catalog`, HTML and
+Markdown "Compliance Mapping" sections; `compliance_refs` on each finding
+(additive, only when on). `status: "no_finding"` means *no finding was raised
+during this scan* — never "compliant"; unmapped findings appear in
+`findings_without_control` with `control_id: null` + a "no direct obligation"
+rationale; native-only runs carry an `evidence_note` because no evidence ids
+were captured. Block: no timestamps, bounded, deterministic.
+
+**Tests.** `compliance/tests/` (data model, kind vocabulary, catalog
+parse/validate, engine, report block, built-in catalog content),
+`tests/test_compliance_cli.py`, `tests/test_compliance_reporter.py`,
+`tests/test_compliance_e2e.py` (`--compliance all` with and without
+`--agentic`), `tests/test_compliance_byte_identical.py`.
+
+**Byte-identical check (`--compliance` off).** Re-run after 5c against a real
+`git worktree add --detach <tmp>/baseline v2.1.3-agentic-phase4` (`abc4e02`)
+checkout, same argv and fixed loopback target as §13.12; differing fields are
+enumerated first: JSON 13 wall-clock leaves + SARIF `endTimeUtc` + one
+generated-timestamp line in HTML and in Markdown → **0 non-timing diffs**;
+`compliance`, `compliance_refs` and `agenticUsage` absent from both trees.

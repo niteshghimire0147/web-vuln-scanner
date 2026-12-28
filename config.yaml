@@ -105,3 +105,15 @@ rate_limit:
   require_authorized_resume: true # never resume a paused host without explicit authorization
   # NOTE: AWPTF never rotates IP/MAC/proxy and never bypasses a block. A blocked host is
   # recorded, paused and surfaced to the operator for an authorized decision.
+
+# Layer 3 — compliance framework mapping (off by default; used only with --compliance).
+#  See docs/AGENTIC_DESIGN.md §J. Catalogs are data-only, versioned YAML/JSON; a
+#  malformed catalog, an unknown framework name or "--compliance all" with no catalog
+#  is exit 2 at run start. A mapping is NOT legal advice, and "no finding" never
+#  means "compliant". There is no configuration-based enabling: --compliance only.
+compliance:
+  # Operator-supplied catalogs, loaded after the built-in catalogs (paths are used
+  # as given: absolute or relative to the working directory). A catalog replaces any
+  # loaded catalog with the same framework slug as a whole document (no merge).
+  # --compliance-catalog on the command line replaces this list entirely.
+  catalog_paths: []

@@ -55,6 +55,90 @@ def _safe_href(url: Any) -> str:
     return "#"
 
 
+def _compliance_html(compliance: dict[str, Any]) -> str:
+    """The compliance section (docs/AGENTIC_DESIGN.md §J.4): one card per framework.
+
+    Each card carries the catalog identity, the disclaimer, one table row per
+    assessed control (status, finding count, evidence ids), the mapped findings
+    with their rationale, the findings without a control, and the evidence note.
+    Returns "" when there is no compliance block, so a report generated with
+    ``--compliance`` off is byte-identical to the previous release (§J.7).
+    """
+    frameworks = compliance.get("frameworks") or []
+    if not frameworks:
+        return ""
+    cards = []
+    for fw in frameworks:
+        rows = []
+        detail = []
+        for row in fw.get("controls_assessed", []):
+            control_id = row.get("control_id", "")
+            title = row.get("title", "")
+            status = str(row.get("status", ""))
+            findings = row.get("findings", [])
+            evidence = ", ".join(f"<code>{_e(e)}</code>"
+                                 for e in row.get("evidence_collected", [])) or "—"
+            rows.append(
+                f"<tr><td><code>{_e(control_id)}</code></td><td>{_e(title)}</td>"
+                f"<td>{_e(status)}</td>"
+                f"<td>{_e(row.get('findings_total', len(findings)))}</td>"
+                f"<td>{evidence}</td></tr>"
+            )
+            if not findings:
+                continue
+            items = "".join(
+                f"<li><code>{_e(f.get('finding_fingerprint', ''))}</code> "
+                f"{_e(f.get('title', ''))} <span class=\"muted\">("
+                f"{_e(f.get('severity', ''))} · {_e(f.get('verification_status', ''))}"
+                + (f" · {_e(f.get('evidence_ref'))}" if f.get("evidence_ref") else "")
+                + f")</span> — {_e(f.get('rationale', ''))}</li>"
+                for f in findings
+            )
+            detail.append(
+                f"<p><strong><code>{_e(control_id)}</code> {_e(title)}</strong> "
+                f"<span class=\"muted\">({_e(status)})</span></p>"
+                f"<ul class=\"related\">{items}</ul>"
+            )
+        without = fw.get("findings_without_control") or []
+        without_html = ""
+        if without:
+            items = "".join(
+                f"<li><code>{_e(e.get('finding_fingerprint', ''))}</code> "
+                f"<code>{_e(e.get('finding_kind', ''))}</code> — "
+                f"{_e(e.get('rationale', ''))}</li>"
+                for e in without
+            )
+            without_html = (
+                f"<p><strong>Findings without a matching control "
+                f"({len(without)}):</strong></p><ul class=\"related\">{items}</ul>"
+            )
+        note = fw.get("evidence_note") or ""
+        note_html = f'<p class="muted">Note: {_e(note)}</p>' if note else ""
+        cards.append(f"""
+    <div class="card">
+      <div class="card-header">
+        <strong>{_e(fw.get('framework', ''))}</strong>
+        <span class="owasp-tag">catalog {_e(fw.get('catalog_version', ''))} · effective
+          {_e(fw.get('effective_date', ''))} · {_e(fw.get('source', ''))}</span>
+      </div>
+      <div class="card-body">
+        <p class="muted">{_e(fw.get('disclaimer', ''))}</p>
+        {note_html}
+        <table class="net"><thead><tr><th>Control</th><th>Title</th><th>Status</th>
+          <th>Findings</th><th>Evidence collected</th></tr></thead>
+          <tbody>{''.join(rows)}</tbody></table>
+        {''.join(detail)}
+        {without_html}
+      </div>
+    </div>""")
+    return f"""
+  <section>
+    <h2>Compliance Mapping</h2>
+    <p class="muted">{_e(compliance.get('disclaimer', ''))}</p>
+    {''.join(cards)}
+  </section>"""
+
+
 class HtmlReporter:
     def render(self, data: dict[str, Any]) -> str:
         target   = data.get("target", data.get("url", "Unknown"))
@@ -167,6 +251,9 @@ class HtmlReporter:
       resets {_e(health.get('total_resets', 0))}</p>
     {events_table}
   </section>"""
+
+        # ── Compliance mapping (Layer 3, §J) ──────────────────────────────
+        compliance_section = _compliance_html(data.get("compliance") or {})
 
         # ── Findings cards ─────────────────────────────────────────────────
         cards_html = []
@@ -319,7 +406,7 @@ class HtmlReporter:
     </div>
   </div>
 {chains_section}
-{network_section}
+{network_section}{compliance_section}
   <section>
     <h2>Findings ({total})</h2>
     {findings_section}

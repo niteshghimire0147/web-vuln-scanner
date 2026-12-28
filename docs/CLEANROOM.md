@@ -1,9 +1,13 @@
 # Clean-room attestation
 
-**Scope:** AWPTF v2.1.3 hybrid platform, Layer 2 (agentic plane), Phases 1, 2
-and 3 — `agentic/`, `core/scope.py`, the additive agentic hooks in `main.py`,
-`automation/profile_loader.py`, `reporter/sarif_reporter.py`, the `agentic:`
-block in `config.yaml` and the tests under `agentic/tests/`.
+**Scope:** AWPTF v2.1.3 hybrid platform, Layer 2 (agentic plane) and Layer 3
+(compliance), Phases 1–5 — `agentic/`, `core/scope.py`, the additive agentic
+hooks in `main.py`, `automation/profile_loader.py`, `reporter/sarif_reporter.py`,
+the `agentic:` block in `config.yaml` and the tests under `agentic/tests/`;
+and, for Phase 5, `compliance/` (including `compliance/catalogs/*.yaml`), the
+`compliance:` block in `config.yaml`, the additive `--compliance` wiring in
+`main.py`, the additive compliance block in `reporter/*`, and the tests under
+`compliance/tests/` and `tests/test_compliance_*.py`.
 
 **Author:** the AWPTF implementation (this change set).
 **Date:** 2026-12-28.
@@ -18,7 +22,12 @@ marker, the planner `findings_by_module` view (4a), the `nmap` tool (4b-1), the
 `subdomains` tool with its registered-domain scope exception (4b-2), the
 `server_analysis` / `vuln_lookup` tools with bounded payload generation (4c) and
 the registry / profile / CLI wiring with the loopback e2e and the
-byte-identical check (4d).
+byte-identical check (4d); Phase 5 — extended to cover the compliance layer:
+the data model, finding-kind vocabulary, catalog parser/validator, mapping
+engine and report block (`compliance/`), the three built-in catalogs
+(`compliance/catalogs/*.yaml`), the `--compliance` / `--compliance-catalog` CLI
+and `config.yaml` `compliance:` block, and the additive compliance block in the
+four reporters.
 
 ## Attestation
 
@@ -109,3 +118,28 @@ and the public sources above. It is not derived from any vendor document.
   docs/AGENTIC.md §13.9).
 * Dependencies are unchanged: the standard library, `requests`,
   `beautifulsoup4`, `PyYAML` (and `pytest`, `responses` for the tests).
+* Phase 5 adds `compliance/__init__.py`, `data_model.py`, `finding_kinds.py`,
+  `catalog.py`, `report_block.py`, `engine.py`, `compliance/catalogs/*.yaml`
+  and `compliance/tests/`, plus the additive `--compliance` wiring in `main.py`,
+  the `compliance:` block in `config.yaml` and the additive compliance block in
+  `reporter/sarif_reporter.py`, `reporter/html_reporter.py` and
+  `reporter/markdown_reporter.py`; `modules/`, `core/verification.py`,
+  `core/result_collector.py`, `core/scanner_engine.py` and `agentic/` are
+  unchanged. With `--compliance` off the JSON, SARIF, HTML and Markdown reports
+  are byte-identical to the Phase 4 tag `v2.1.3-agentic-phase4` (`abc4e02`)
+  after normalising wall-clock fields only — verified after 5c against a real
+  `git worktree add --detach` checkout (13 raw JSON leaves + 1 SARIF leaf + one
+  timestamp line each in HTML and Markdown differ; 0 after normalisation).
+* **Phase 5 catalog content is originally authored.** No third-party compliance
+  toolkit, mapping spreadsheet, template or dataset was copied. Control ids
+  (`Art.9`, `Art.15`, `GV.6`, `MP.4`, `ME.2`, `ME.3`, `MG.1.3`, `6.1.2`,
+  `6.1.4`, `8.3`, `8.4`, `9.1`, `9.2`) are public identifiers of the cited
+  instruments (Regulation (EU) 2024/1689; NIST AI 100-1; ISO/IEC 42001:2023).
+  Control titles, descriptions, disclaimers and every rationale were written for
+  this project; the standard texts are not reproduced beyond short identifiers
+  and paraphrased obligations, and ISO/IEC 42001 itself must be obtained from
+  ISO/IEC. The catalogs bundle **no CVE data**, carry no thresholds, and ship as
+  `0.1-proposed` draft mappings that explicitly say "not legal advice" —
+  the mapping logic is a fixed catalog lookup (no LLM, no inference, no
+  network), and the built-in content was checked against the public framework
+  structures (control ids and titles) when the catalogs were authored.

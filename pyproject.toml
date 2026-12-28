@@ -44,12 +44,12 @@ web-vuln-scanner = "main:main"
 py-modules = ["main"]
 
 [tool.setuptools.packages.find]
-include = ["core*", "modules*", "reporter*", "utils*", "ingest*", "automation*"]
+include = ["core*", "modules*", "reporter*", "utils*", "ingest*", "automation*", "compliance*"]
 
 # ── Tooling ────────────────────────────────────────────────────────────────
 
 [tool.pytest.ini_options]
-testpaths = ["tests", "agentic/tests"]
+testpaths = ["tests", "agentic/tests", "compliance/tests"]
 addopts = "-q"
 
 [tool.coverage.run]

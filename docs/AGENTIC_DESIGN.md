@@ -2,9 +2,10 @@
 
 Status: **Phase 0 approved.** This file is the single source of truth. Later
 phases cite it (e.g. "per `docs/AGENTIC_DESIGN.md` §B") instead of re-deriving
-from the original brief. Scope of the current build: **Phases 0–4** (§I is
-approved and 4a–4d are implemented — Phase 4 complete); Phase 5 is deferred
-to v2.
+from the original brief. Scope of the current build: **Phases 0–5 complete**
+(§I: 4a–4d implemented — Phase 4 complete; **§J: 5a–5c implemented and
+approved — Phase 5 complete**; the built-in catalogs ship as `0.1-proposed`
+pending legal review, §J.6).
 
 ## 0.1 Clean-room statement
 
@@ -111,7 +112,8 @@ replaces the finding-level fingerprint.
 - `--agentic-replay <run_id>` — reuse recorded LLM responses and approval
   decisions, revalidate scope, make **no requests to the target**.
 - `--fail-on-include native|agentic|both` — see §C.
-- `--compliance eu_ai_act|nist_ai_rmf|iso_42001|all` — Layer 3 (v2).
+- `--compliance eu_ai_act|nist_ai_rmf|iso_42001|all` — Layer 3; **Phase 5, see
+  §J** (frameworks may also name an operator-supplied catalog).
 - **`agentic_usage` block** `{llm_calls, prompt_tokens, completion_tokens,
   total_tokens, estimated_cost, provider, model}` — **omitted entirely when
   `--agentic` is off**; JSON/SARIF then byte-identical to v2.1.3. Present in
@@ -429,11 +431,14 @@ filter in `main.py`. Phase 4: `tools/nmap_tool`, `tools/subdomain_tool`,
 `headers_scope` marker in `anti_hallucination` / `evidence_store`, the
 `findings_by_module` view in `planner` / `orchestrator`, and the registry /
 profile / CLI wiring in `tool_registry`, `profile` and `main.py`.
-`compliance/` (v2), `core/scope.py` (new), and additive flags in `main.py`. No
-existing directory is reorganized; no existing schema, exit code, or report
-changes when the new features are off (with `--agentic` off, JSON and SARIF are
-byte-identical to the Phase 3 tag `v2.1.3-agentic-phase3` after normalising
-wall-clock fields — docs/AGENTIC.md §13.9).
+Phase 5 (§J): `compliance/data_model`, `compliance/finding_kinds`,
+`compliance/catalog`, `compliance/engine`, `compliance/report_block` and the
+versioned `compliance/catalogs/*.yaml`. `core/scope.py` (new), and additive flags
+in `main.py`. No existing directory is reorganized; no existing schema, exit
+code, or report changes when the new features are off (with `--agentic` off,
+JSON and SARIF are byte-identical to the Phase 3 tag `v2.1.3-agentic-phase3`
+after normalising wall-clock fields — docs/AGENTIC.md §13.9; with
+`--compliance` off they are byte-identical to tag `v2.1.3-agentic-phase4`).
 
 ## I. Phase 4 — read-only reconnaissance and per-class extractors (approved)
 
@@ -866,3 +871,451 @@ v2.1.3-agentic-phase3`).
   off against a real `git worktree add --detach <tmp> v2.1.3-agentic-phase3`
   checkout: identical after zeroing wall-clock fields only (see
   docs/AGENTIC.md §13.9 / §13.12).
+
+## J. Phase 5 — compliance layer (Layer 3) (implemented)
+
+Status: **implemented — batches 5a, 5b and 5c approved and shipped.** What
+ships: `compliance/` (data model, kind vocabulary, catalog parser/validator,
+engine, report block, the three built-in catalogs), the `--compliance` /
+`--compliance-catalog` flags and `config.yaml` `compliance:` block in
+`main.py`, the additive compliance block in the JSON / SARIF / HTML / Markdown
+reporters, and the tests (`compliance/tests/`,
+`tests/test_compliance_cli.py`, `tests/test_compliance_reporter.py`,
+`tests/test_compliance_e2e.py`, `tests/test_compliance_byte_identical.py`).
+The byte-identical check with `--compliance` off was re-run after 5c against
+tag `v2.1.3-agentic-phase4`: identical after normalising wall-clock fields
+only (§J.7). Phase 5
+adds a deterministic compliance layer on top of the existing findings: every
+finding is mapped to the obligations of the operator-selected framework (EU AI
+Act, NIST AI RMF, ISO/IEC 42001, or an operator-supplied catalog) and every
+control in the catalog is accounted for in the report — either by findings or by
+"no finding — evidence collected". It changes no safety or verification
+behaviour (§0.2, §A, §B, §0.6) and is inert when `--compliance` is off: reports,
+exit codes and finding dicts are byte-identical to tag
+`v2.1.3-agentic-phase4` (`abc4e02`).
+
+The catalogs are **legally sensitive** (§J.6): the built-in catalogs ship as
+**proposed** mappings (`version: "0.1-proposed"`), carry a "not legal advice"
+disclaimer, and are never represented as legally reviewed. No mapping is ever
+fabricated (§J.7).
+
+### J.0 Explicitly not in Phase 5
+
+No legal advice and no compliance certification. No parsing of the target
+system's own documentation. **No LLM in the mapping path** — a catalog lookup,
+not an inference (§J.3). No new probe, no new tool, no change to scanning,
+verification, the approval gate, scope or the evidence store. No PII redaction
+(§G.1 stands). No CVE data in catalogs. No report-schema change when
+`--compliance` is off. No web-console change. No retest mode, no MCP adapter, no
+live steering.
+
+### J.1 Compliance data model (`compliance/data_model.py`, new package)
+
+* `ComplianceRef` — frozen dataclass `{framework: str, control_id: str | None,
+  rationale: str}` with `to_dict()` → `{"framework", "control_id", "rationale"}`.
+  `control_id` is `None` **only** together with a "no direct obligation"
+  rationale (§J.3). `framework` is the catalog's framework slug; `rationale` is
+  non-empty.
+* `NOT_LEGAL_ADVICE` — the single disclaimer string used by every compliance
+  report block (and mirrored in every catalog's own `disclaimer`): *"This report
+  is not legal advice. Compliance determination requires independent legal
+  review. A control reported as 'no finding' was assessed by this scan only: it
+  may still be non-compliant for reasons this scan cannot observe."*
+* `ControlResult` / `FrameworkReport` — the typed shapes of §J.4.
+
+Findings gain **one optional field**: `compliance_refs: [ {framework,
+control_id, rationale}, … ]`, populated **only** when `--compliance` is on.
+When off the key is absent — the finding dict is byte-identical to Phase 4.
+
+### J.2 Catalog format (data-only, versioned; `compliance/catalog.py`)
+
+YAML or JSON (`.yaml`, `.yml`, `.json`), read with `yaml.safe_load` (JSON is a
+subset). Every key is required; no other key is accepted:
+
+```yaml
+framework: eu_ai_act            # slug [a-z0-9_]{1,64}
+version: "0.1-proposed"         # non-empty string (semver or date-suffixed)
+effective_date: "2024-08-01"    # ISO date of the instrument / edition cited
+source: "Regulation (EU) 2024/1689"
+disclaimer: "Not legal advice. …"   # non-empty, must mention legal review
+controls:
+  - id: "Art.15"                # unique within the catalog
+    title: "Robustness, accuracy and cybersecurity"
+    description: "…"
+    finding_types:
+      - type: "sql_injection"   # MUST be a kind of the closed vocabulary (§J.3)
+        rationale: "…"
+```
+
+Validation — every failure raises `CatalogError` → **exit 2 at run start**,
+before any target request:
+
+* **unknown keys rejected** at every level; **execution-shaped keys rejected
+  anywhere** (`run`, `command`, `exec`, `execute`, `shell`, `script`, `hooks`,
+  `hook`, `cmd`, `webhook`, `callback`, `post_to`, `notify_url`, …);
+* `framework` matches `^[a-z0-9_]{1,64}$`; `version`, `effective_date`, `source`
+  non-empty strings (≤ 120 chars); `disclaimer` non-empty (≤ 500 chars) and
+  **must contain the substring "not legal advice"** (case-insensitive) — a
+  catalog without it is rejected (`CatalogError` → exit 2);
+* `controls` a non-empty list of ≤ 200 controls; `id` unique, non-empty, ≤ 64
+  chars; `title` ≤ 200 chars; `description` ≤ 1000 chars; `finding_types` a
+  list of ≤ 500 entries — **it may be empty** (amended in 5c): a control that
+  no finding kind defensibly maps (an obligation a web scan cannot evidence)
+  must then carry a non-empty `description` saying why, and is still assessed —
+  always `no_finding`, with the scan's `evidence_collected`;
+* `finding_types[].type` must be a member of `FINDING_KINDS` **and not
+  `"other"`** (the fallback kind is never mapped — that is the fail-closed
+  "no direct obligation" path); `rationale` non-empty, ≤ 500 chars; the same
+  `type` may not appear twice inside one control (the same `type` under
+  *several* controls is a legitimate multi-mapping and is kept);
+* catalog file ≤ 256 KB; unreadable file or malformed YAML/JSON → `CatalogError`.
+
+Loading and precedence: built-ins ship at `compliance/catalogs/<framework>.yaml`
+(§J.6); operator catalogs come from `--compliance-catalog <path>` (repeatable) or
+`config.yaml` `compliance.catalog_paths: [ … ]`. **An operator catalog overrides
+the built-in with the same `framework` name** — the whole catalog is replaced,
+never merged (a catalog is a versioned document; a partial merge would be
+ambiguous). Load order: built-ins → `config.yaml` paths → `--compliance-catalog`
+paths, later wins. The selected catalog's `framework`, `version` and
+`effective_date` are recorded in the report (§J.4) for the audit trail.
+
+### J.3 Mapping engine (deterministic, no LLM; `compliance/engine.py`)
+
+A finding's `type` field is not a stable vocabulary — the native modules usually
+leave it to the finding's title, while the Phase 4 tools set slugs
+(`open_port`, `known_vulnerability`, …). So the engine first derives one
+**finding kind** per finding, deterministically, from the finding's own fields
+(the same style as `agentic/anti_hallucination.finding_class`: module tag first,
+then explicit `type`, then CWE id / title keywords, else `"other"`), and then
+looks that kind up in the catalog. `compliance/finding_kinds.py`:
+
+`FINDING_KINDS` (closed vocabulary; **module tag first**, then the explicit
+`type`, then the secondary keyword rules, else `"other"`):
+
+**Module-first dispatch table** (ruled at §J approval — the module decides, then
+the title/type refines within that module):
+
+| module | kind |
+|---|---|
+| `sqli` | `sql_injection` |
+| `xss` | `xss` |
+| `ssrf` | `ssrf` |
+| `bac` | `access_control` |
+| `auth` | `authentication` |
+| `api` | `api_security` — **one kind** for all API findings (BOLA, missing auth, rate limit, CORS, admin API, docs, shadow version, verbose error) |
+| `ai` | `ai_risk` |
+| `headers` | `missing_security_header` (incl. HSTS missing); title "Weak Content-Security-Policy…" → `weak_security_configuration`; title "Information Disclosure via …" → `information_disclosure` |
+| `crypto` | `transport_security` — cleartext HTTP, no-HTTPS-redirect, TLS and the HSTS findings **including** "Missing Security Header: Strict-Transport-Security" and "HSTS max-age Too Short"; title "…Exposed in HTTP Response" → `secret_exposure`; title "Insecure Cookie…" or "Sensitive Parameter … Transmitted in URL" → `weak_security_configuration` |
+| `info` | `information_disclosure` — **always**; `info` never yields `secret_exposure` (`secret_exposure` is only the `crypto` "…Exposed in HTTP Response" finding) |
+| `nmap` | dispatch on the finding `type`: `open_port` → `open_port`; `service_version` / `nmap_script` → `service_version` |
+| `server_analysis` | `information_disclosure` — both `server_banner` and `tech_fingerprint` (version / technology disclosure); `server_analysis` never yields `weak_security_configuration` |
+| `subdomains` | `subdomain_discovery` |
+| `vuln_lookup` | `known_vulnerability` |
+
+HSTS is deliberately split by module: `headers` HSTS-missing →
+`missing_security_header`; `crypto` HSTS findings (missing **or** short max-age)
+→ `transport_security`. The same title can therefore carry a different kind
+depending on the module that produced it; a catalog maps both kinds to the same
+control where appropriate.
+
+**Secondary rules** (findings without a known `module` tag — e.g. imported
+reports): explicit `type` first (`open_port` → `open_port`; `service_version` /
+`nmap_script` → `service_version`; `server_banner` / `tech_fingerprint` →
+`information_disclosure`; `subdomain_discovery` → `subdomain_discovery`;
+`known_vulnerability` → `known_vulnerability`), then `cwe_id` (CWE-89 →
+`sql_injection`; CWE-79 with a payload → `xss`), then title keywords
+("sql injection" → `sql_injection`; "reflected xss" / "cross-site scripting" →
+`xss`; "ssrf" → `ssrf`; "missing security header" → `missing_security_header`;
+"weak content-security-policy" / "insecure cookie" / "sensitive parameter" →
+`weak_security_configuration`; "verbose error" / "sensitive file" /
+"sensitive path" / "robots.txt" / "stack trace" / "documentation exposed" /
+"information disclosure" → `information_disclosure`; "idor" / "path traversal" /
+"restricted path" / "method override" → `access_control`; "lockout" /
+"session token" / "jwt" → `authentication`; `api\d` / "bola" / "cors" →
+`api_security`; `llm\d\d` → `ai_risk`), else `"other"`.
+
+Reachability from the shipped modules (every kind below is produced today —
+a parametrized test asserts module → kind for each): `sql_injection` (`sqli`),
+`xss` (`xss`), `ssrf` (`ssrf`), `access_control` (`bac`),
+`authentication` (`auth`), `api_security` (`api`), `ai_risk` (`ai`),
+`missing_security_header` (`headers`), `weak_security_configuration` (`headers`
+weak CSP; `crypto` insecure cookie / URL parameter), `transport_security`
+(`crypto`), `secret_exposure` (`crypto`), `information_disclosure` (`info`,
+`headers` disclosure titles, `server_analysis`), `open_port` / `service_version`
+(`nmap` finding types), `subdomain_discovery`
+(`subdomains`), `known_vulnerability` (`vuln_lookup`). `"other"` is the
+fail-closed fallback and is never mappable.
+
+Algorithm, per requested framework:
+
+1. `kind = finding_kind(finding)` for every finding of the report (native,
+   agentic and imported; the compliance layer does not care where a finding
+   came from).
+2. Index the catalog: `kind -> [(control_id, rationale), …]` (a kind listed
+   under several controls yields one ref per control).
+3. Per finding: for each control that lists its kind, append a `ComplianceRef`
+   `{framework, control_id, rationale}`. If **no** control lists the kind, append
+   `{framework, control_id: None, rationale: "no direct obligation for finding
+   kind '<kind>' in <framework> <version>"}` — the fail-closed fallback; a
+   finding is never left without a ref for a requested framework.
+4. Per catalog control: the findings mapped to it (ordered by fingerprint) ->
+   `status = "finding"`; a control with no mapped finding -> `status =
+   "no_finding"` (it was still assessed: the catalog control was evaluated
+   against the run's findings). Every control of the catalog appears exactly
+   once — no control is omitted.
+
+Determinism: the lookup is a pure function of the finding dicts and the
+catalog; no LLM, no network, no clock, no randomness; findings ordered by
+fingerprint, evidence ids sorted, controls in catalog order.
+
+### J.4 Compliance report block (`compliance/report_block.py`)
+
+Top-level `compliance` object of the JSON report (SARIF carries the same
+structure as a run property), one framework block per requested framework:
+
+```json
+"compliance": {
+  "disclaimer": "<NOT_LEGAL_ADVICE>",
+  "frameworks": [
+    {"framework": "eu_ai_act", "catalog_version": "0.1-proposed",
+     "effective_date": "2024-08-01", "source": "Regulation (EU) 2024/1689",
+     "controls_assessed": [
+       {"control_id": "Art.15", "title": "Robustness, accuracy and cybersecurity",
+        "status": "finding",
+        "findings": [{"finding_fingerprint": "…", "title": "…", "severity": "HIGH",
+                      "verification_status": "suspected", "evidence_ref": "ev-…",
+                      "rationale": "…"}],
+        "evidence_collected": ["ev-…", "ev-…"]},
+       {"control_id": "Art.11", "title": "Technical documentation",
+        "status": "no_finding", "findings": [],
+        "evidence_collected": ["ev-…"]}
+     ],
+     "disclaimer": "<NOT_LEGAL_ADVICE>",
+     "evidence_note": "…",
+     "findings_without_control": [
+       {"finding_fingerprint": "…", "finding_kind": "subdomain_discovery",
+        "rationale": "no direct obligation for finding kind 'subdomain_discovery' in eu_ai_act 0.1-proposed"}
+     ]}
+  ]
+}
+```
+
+* `findings_without_control` — **every finding assessed against this framework
+  whose kind maps to no control of the catalog** (`control_id: None`, §J.3 step
+  3), sorted by fingerprint (≤ 200 entries): the operator sees in one place
+  "these findings were assessed against <framework>; none of its controls
+  defensibly map to them". Such a finding's own `compliance_refs` still carries
+  `{framework, control_id: None, rationale: "no direct obligation …"}` (§J.1);
+  it is **not** listed under any `controls_assessed` row (no control matched).
+
+* `status` is `"finding"` or `"no_finding"`. **`no_finding` means "no finding
+  was raised for this control during this scan"** — never "compliant", never
+  "satisfied". The disclaimer states that a control may still be non-compliant
+  for reasons the scan cannot observe.
+* `evidence_collected` — sorted unique evidence ids (`evidence_ref` +
+  `evidence_refs`, §H.4) of the findings assessed against that framework: for a
+  `finding` row the ids of the findings mapped to it; for a `no_finding` row the
+  ids referenced by the findings that were assessed for that framework, so every
+  row shows what was collected (possibly `[]`). When the run captured no
+  evidence ids at all — e.g. a native-only run without `--agentic`, whose
+  findings carry no evidence ids — the **framework block** carries
+  `"evidence_note": "no evidence ids were captured for this run (evidence refs
+  require --agentic); findings were mapped from the scan results"`. The rows are
+  still present and still `no_finding`; the block never claims evidence that does
+  not exist.
+* `finding_fingerprint` = the finding's `fp` (set by `core/result_collector`) or
+  `core.result_collector._fingerprint(finding)` (read-only import, no core
+  change).
+* Bounds: ≤ 50 findings listed per control (plus `"findings_total"`), ≤ 200
+  evidence ids per row; rationales clipped to 500 chars.
+* `disclaimer` is a **required** field of the compliance block **and** of every
+  framework block (`NOT_LEGAL_ADVICE`, §J.1) — a test asserts presence and
+  non-emptiness.
+* No timestamps in the block: the output is a pure function of the findings and
+  the catalogs (deterministic, reproducible).
+
+### J.5 CLI flag and reporter integration (`main.py`, `reporter/*`)
+
+* `--compliance <names|all>` — comma-separated framework slugs, or `all`.
+  Default `None` (off). Valid names = the built-in frameworks (§J.6) **plus**
+  every framework provided by a loaded catalog; an unknown name is
+  **exit 2 at run start**, before any target request. `all` = every loaded
+  framework, sorted by slug.
+* `--compliance-catalog <path>` — operator-supplied catalog, repeatable
+  (`action="append"`), overrides a built-in with the same `framework` (§J.2).
+  Unreadable / malformed -> exit 2 at run start.
+* `config.yaml`: additive `compliance:` block with `catalog_paths: []` (list of
+  non-empty strings; unknown keys rejected; malformed -> exit 2). Precedence:
+  built-ins -> `config.yaml` `compliance.catalog_paths` -> `--compliance-catalog`
+  paths, later wins.
+* **When `--compliance` is on** (after the finding set is final, before the
+  reports are written): the compliance block is computed once (§J.3/§J.4);
+  every finding dict gains `compliance_refs` (§J.1); then
+  * **JSON** — top-level `"compliance"` key (the reporter dumps the report dict;
+    the key is added to the report data only when compliance is on);
+  * **SARIF** — `runs[0].properties.compliance` (the same block) and
+    `runs[0].properties.compliance_catalog` = `[{"framework", "catalog_version",
+    "effective_date"}, ...]` for the audit trail;
+  * **HTML** — a compliance section: per-framework header (version, effective
+    date, source), a controls table (control id, title, status, findings,
+    evidence collected), the "no finding - evidence collected" rows, and the
+    disclaimer;
+  * **Markdown** — the same content as a Markdown section.
+* **When `--compliance` is off**: no compliance code runs, no compliance key in
+  any report, no `compliance_refs` on any finding — JSON, SARIF, HTML and
+  Markdown are **byte-identical** to tag `v2.1.3-agentic-phase4` (`abc4e02`)
+  after normalising wall-clock fields (real `git worktree add --detach` diff).
+* Compliance does not require the agentic plane: a native-only run
+  (`--agentic` off) still gets the compliance block, with the `evidence_note`
+  of §J.4 (native findings carry no evidence ids).
+* Exit codes are unchanged: `--compliance` never changes `--fail-on` (§C) — a
+  compliance mapping is not a finding.
+
+### J.6 Built-in catalogs (`compliance/catalogs/*.yaml`, implemented in 5c)
+
+Three versioned, data-only YAML catalogs ship with the code. Each carries
+`framework`, `version`, `effective_date`, `source`, its own `disclaimer` and
+`controls` (§J.2):
+
+| catalog | framework | version | effective_date | source |
+|---|---|---|---|---|
+| `eu_ai_act.yaml` | `eu_ai_act` | `0.1-proposed` | `2024-08-01` | Regulation (EU) 2024/1689 |
+| `nist_ai_rmf.yaml` | `nist_ai_rmf` | `0.1-proposed` | `2023-01-26` | NIST AI RMF 1.0 (NIST AI 100-1) |
+| `iso_42001.yaml` | `iso_42001` | `0.1-proposed` | `2023-12-01` | ISO/IEC 42001:2023 |
+
+* **EU AI Act** — obligations relevant to a scanner: Art. 9 (risk management),
+  Art. 10 (data governance), Art. 11 + Annex IV (technical documentation),
+  Art. 12 (record-keeping), Art. 14 (human oversight), Art. 15 (robustness,
+  accuracy, cybersecurity), Art. 17 (quality management). Example: a
+  `sql_injection` / `xss` finding maps to Art. 15 (the cybersecurity
+  requirement) with a rationale saying so; a `service_version` /
+  `information_disclosure` finding maps to Art. 11 / Annex IV or Art. 15 only
+  where that is defensible.
+  **Phase-in dates (ruled at §J approval).** `effective_date` in the catalog is
+  the regulation's **entry into force (2024-08-01)** and stays so; the control
+  `rationale`s must state **when the obligation becomes enforceable**:
+  prohibited practices + AI literacy from **2025-02-02**; general-purpose AI
+  models and governance from **2025-08-02**; high-risk Annex III systems from
+  **2026-08-02**; high-risk Annex I systems from **2027-08-02** (e.g. Art. 15
+  for Annex III high-risk systems: from 2026-08-02).
+* **NIST AI RMF** — AI RMF 1.0 Core elements in their official id form:
+  category ids where the category text is the closest fit (`GV.6` third-party /
+  supply-chain risk policies, `MP.4` risks mapped for all components including
+  third-party, `ME.2` evaluated for trustworthy characteristics, `ME.3`
+  tracking identified risks over time) and the subcategory `MG.1.3` (responses
+  to high-priority risks, quoted verbatim from the AI RMF 1.0 tables). The AI
+  RMF is voluntary guidance; the catalog records the version it maps against
+  (1.0, NIST AI 100-1) and that it is not re-checked against any later draft.
+* **ISO/IEC 42001** — clauses of the harmonized management-system structure as
+  used by ISO/IEC 42001:2023: `6.1.2` AI risk assessment and `6.1.4` AI system
+  impact assessment (planning), `8.3` AI risk treatment and `8.4` AI system
+  impact assessment (operation), `9.1` monitoring, measurement, analysis and
+  evaluation and `9.2` internal audit (performance evaluation).
+
+Rules for the shipped mappings:
+
+* a mapping is only listed where it is **defensible**; where the link is
+  uncertain the `rationale` says so ("proposed mapping — legal review
+  required"); where nothing maps, the kind is simply absent from the catalog and
+  the finding is reported with `control_id: None` (§J.3 step 3) — *no forced
+  mapping*;
+* `"other"` is never mapped; no CVE ids, no thresholds, no CVE data in a
+  catalog;
+* **legal review is a prerequisite for commercial release.** The shipped
+  catalogs stay `version: "0.1-proposed"` (and say so in their `disclaimer`)
+  until an operator or domain expert has reviewed the mappings; the reviewed
+  catalog becomes `1.0` (the operator's signed-off artifact — internal
+  consistency and defensibility are what `0.1-proposed` claims, not legal
+  accuracy);
+* a corrected mapping bumps the catalog version; catalogs are never silently
+  changed in place.
+
+**Shipped mappings (5c).** Each catalog lists the obligations of the control
+list and maps only what a web scan can evidence; an obligation with no
+defensible finding kind carries `finding_types: []` plus a `description` saying
+why (§J.2) and is always reported `no_finding`:
+
+| catalog | controls | controls with mapped finding kinds |
+|---|---|---|
+| `eu_ai_act` | `Art.9`, `Art.10`, `Art.11`, `Art.12`, `Art.14`, `Art.15`, `Art.17` | **Art.9** (`open_port`, `known_vulnerability`); **Art.15** (13 kinds — the exploitable flaws, hardening and disclosure kinds). Art.10/11/12/14/17 are not observable by a web scan |
+| `nist_ai_rmf` | `GV.6`, `MP.4`, `ME.2`, `ME.3`, `MG.1.3` | **GV.6** (`known_vulnerability`, `service_version`); **ME.2** (13 kinds); **ME.3** (`known_vulnerability`, `service_version`); **MG.1.3** (10 exploitable kinds). `MP.4` has no observable finding kind |
+| `iso_42001` | `6.1.2`, `6.1.4`, `8.3`, `8.4`, `9.1`, `9.2` | **8.3** (10 exploitable kinds); **8.4** (`information_disclosure`, `secret_exposure`); **9.1** (`known_vulnerability`, `service_version`). `6.1.2`/`6.1.4`/`9.2` have no observable finding kind |
+
+`subdomain_discovery` is mapped by none of the three built-ins — it falls back
+to `control_id: None` with a "no direct obligation" rationale and appears in
+each framework's `findings_without_control`. Every EU AI Act finding-type
+rationale (and every control `description`) states the phase-in date:
+2026-08-02 for Annex III high-risk systems, 2027-08-02 for Annex I.
+
+### J.7 Invariants (unchanged by Phase 5)
+
+* **No fabricated mappings.** Every `ComplianceRef` either names a real control
+  of the loaded catalog (with its rationale) or has `control_id: None` with a
+  "no direct obligation" rationale. No invented control ids, no tangential
+  mappings, no wildcard kinds.
+* **"Not legal advice"** disclaimer in every compliance report block (and every
+  framework block) and in every catalog — asserted by tests.
+* **Byte-identical when `--compliance` is off**: JSON, SARIF, HTML and Markdown
+  reports, finding dicts (no `compliance_refs`) and exit codes; verified with a
+  real `git worktree add --detach <tmp>/baseline v2.1.3-agentic-phase4`
+  (`abc4e02`) diff, wall-clock fields normalised only. For **HTML and Markdown**
+  the check first enumerates every field/line that differs and reports it; only
+  wall-clock fields (e.g. the rendered generation timestamp) may be normalised —
+  a content difference (ordering, counts, escaping, …) is a bug to fix before
+  approval, never a normalisation candidate.
+* **"No finding — evidence collected" is not "compliant"**: the block says "no
+  finding was raised for this control during this scan"; the disclaimer says a
+  control may still be non-compliant for reasons the scan cannot observe.
+* **Every control is accountable**: every control of the loaded catalog appears
+  exactly once in `controls_assessed`, with either findings (each with its
+  evidence ref when one exists) or an `evidence_collected` list; a control is
+  never omitted or left unaccounted for.
+* **Catalogs are data-only and versioned**: `yaml.safe_load`, unknown keys and
+  execution-shaped keys rejected, malformed catalogs exit 2 at run start, and
+  the catalog's version + effective date are recorded in the report.
+* **Operator-supplied catalogs override built-ins** by framework slug (§J.2).
+* **Safety model unchanged**: §0.2 (Layer 1 authoritative), §0.6 (deterministic
+  gate), §A (approval gate), §B (classify_action) — untouched. No new tool, no
+  new action kind, no scanning change, no LLM in the mapping path.
+* **Native core frozen**: no change to `modules/`, `core/verification.py`,
+  `core/result_collector.py`, `core/scanner_engine.py`; `reporter/*` is extended
+  additively (compliance block only when `--compliance` is on); no CVE data in
+  catalogs; no ARTEX source (§0.1; docs/CLEANROOM.md).
+
+### J.8 Implementation batches (each stops for approval)
+
+* **5a** — `compliance/data_model.py` (`ComplianceRef`, `NOT_LEGAL_ADVICE`),
+  `compliance/catalog.py` (parse + validate, data-only, execution-shaped keys
+  rejected), `compliance/finding_kinds.py` + `compliance/engine.py` (kind
+  vocabulary, mapping, "no direct obligation" fallback, per-control rows,
+  "no finding" semantics), `compliance/report_block.py`; tests under
+  `compliance/tests/`. **Implemented and approved**: `compliance/__init__.py`,
+  `data_model.py`, `finding_kinds.py` (17-kind vocabulary, module-first
+  dispatch), `catalog.py`, `report_block.py`, `engine.py`, `compliance/tests/`
+  (180 tests), `pyproject.toml` (`testpaths` + packaging `include`).
+* **5b** — CLI wiring in `main.py` (`--compliance`, `--compliance-catalog`,
+  `config.yaml` `compliance:` block), `compliance_refs` on findings,
+  `reporter/json_reporter.py`, `reporter/sarif_reporter.py`,
+  `reporter/html_reporter.py`, `reporter/markdown_reporter.py` (additive
+  compliance block only), tests incl. the byte-identical check against tag
+  `v2.1.3-agentic-phase4` with `--compliance` off. **Implemented and approved**:
+  `_compliance_catalog_paths` / `_compliance_frameworks` + the run-start guard
+  in `main()` (exit 2 on a malformed catalog, an unknown framework or
+  `--compliance all` with no catalog loaded), `compliance_refs` on findings,
+  `data["compliance"]` in `_write_output`, SARIF `properties.compliance` +
+  `properties.compliance_catalog`, the HTML/Markdown sections, `config.yaml`
+  `compliance.catalog_paths`; 40 tests (`test_compliance_cli.py`,
+  `test_compliance_reporter.py`, `test_compliance_byte_identical.py` — JSON 13
+  timing leaves, SARIF `endTimeUtc`, one HTML line, one Markdown line, 0
+  non-timing diffs). `catalog.py` also accepts an unquoted YAML date for
+  `effective_date`.
+* **5c** — built-in catalogs (`eu_ai_act.yaml`, `nist_ai_rmf.yaml`,
+  `iso_42001.yaml`, `0.1-proposed`), the `--compliance all` e2e, the final
+  byte-identical check, and docs (`docs/COMPLIANCE.md`, `docs/AGENTIC.md`,
+  `docs/CLEANROOM.md`, this file). **Implemented and approved**: the three
+  catalogs (§J.6 table + shipped mappings), §J.2 amended so `finding_types` may
+  be empty (mandatory `description`), `compliance/tests/test_builtin_catalogs.py`
+  (39 tests), `tests/test_compliance_e2e.py` (5 tests: `--compliance all` with
+  and without `--agentic`), the final byte-identical re-check, `docs/COMPLIANCE.md`
+  rewritten, `docs/AGENTIC.md` §13.13, `docs/CLEANROOM.md`. Full suite at
+  completion: **1506 passed, 5 skipped**.

@@ -53,6 +53,8 @@ from core.rate_limit_manager import RateLimitConfig, RateLimitManager, guard_ses
 from core.network_monitor    import NetworkMonitor
 from modules.rate_limit_detector import RateLimitDetector
 from ingest                 import import_reports, ReportIngestError
+from compliance.catalog     import CatalogError, load_catalogs
+from compliance.engine      import apply_compliance, resolve_framework_names
 from automation             import (load_profile, AutomationRunner, ScanOutcome,
                                     run_schedule, ProfileError, ScheduleError,
                                     normalize_target)
@@ -276,6 +278,47 @@ def _install_rate_limit(session: requests.Session, args: argparse.Namespace):
     return (manager, monitor)
 
 
+def _compliance_catalog_paths(args: argparse.Namespace) -> list:
+    """Catalog paths for this run (§J.5): ``--compliance-catalog``, else config.
+
+    ``--compliance-catalog`` replaces the ``config.yaml`` ``compliance.catalog_paths``
+    list entirely. A malformed config value is a :class:`CatalogError` (exit 2).
+    """
+    cli_paths = getattr(args, "compliance_catalog", None)
+    if cli_paths:
+        return [str(p).strip() for p in cli_paths if str(p).strip()]
+    raw = load_config().get("compliance.catalog_paths", []) or []
+    if isinstance(raw, str):
+        raw = [raw]
+    if not isinstance(raw, list) or any(not isinstance(p, str) or not p.strip()
+                                        for p in raw):
+        raise CatalogError("config.yaml: compliance.catalog_paths must be a list of paths")
+    return [p.strip() for p in raw]
+
+
+def _compliance_frameworks(args: argparse.Namespace) -> tuple:
+    """Resolve ``--compliance`` at run start (§J.5) -> ``(framework_names, paths)``.
+
+    Loads the catalogs (built-ins, then the operator catalogs) and resolves the
+    requested names; ``all`` is every loaded framework. Raises
+    :class:`CatalogError` -> exit 2 for a malformed catalog, an unknown framework
+    name, or ``all`` with no catalog loaded at all.
+    """
+    requested = [name.strip().lower()
+                 for name in str(getattr(args, "compliance", "") or "").split(",")
+                 if name.strip()]
+    if not requested:
+        raise CatalogError("--compliance needs at least one framework name or 'all'")
+    paths = _compliance_catalog_paths(args)
+    catalogs = load_catalogs(paths)
+    names = resolve_framework_names(requested, catalogs)
+    if not names:
+        raise CatalogError(
+            "no compliance catalogs loaded; supply --compliance-catalog or use "
+            "built-in catalogs (available from Phase 5c)")
+    return names, paths
+
+
 def run_scan(args: argparse.Namespace, collect: bool = False):
     print(BANNER, file=sys.stderr)
     log.info("Target : %s", args.url)
@@ -470,6 +513,26 @@ def run_scan(args: argparse.Namespace, collect: bool = False):
             if agentic_result.findings:
                 _recount_summary(summary, all_findings)
 
+    # Compliance layer (Layer 3, §J): map the final findings onto the requested
+    # framework catalogs and attach compliance_refs to each finding (additive).
+    # With --compliance off none of this runs, so every report stays
+    # byte-identical to v2.1.3-agentic-phase4 (§J.7). Compliance does not need
+    # --agentic (native-only findings map too, with an evidence_note).
+    compliance_block = None
+    compliance_error = False
+    compliance_frameworks = list(getattr(args, "_compliance_frameworks", None) or [])
+    if compliance_frameworks:
+        try:
+            compliance_block = apply_compliance(
+                all_findings, compliance_frameworks,
+                catalog_paths=list(getattr(args, "_compliance_catalog_paths", None) or []))
+        except CatalogError as exc:
+            compliance_error = True
+            log.error("compliance mapping failed: %s", exc)
+        else:
+            print(f"  {C_BOLD}Compliance{C_RESET}    : "
+                  f"{', '.join(compliance_block.framework_names())}", file=sys.stderr)
+
     _print_summary(all_findings, elapsed)
     vc = summary.get("verification_counts", {})
     if all_findings:
@@ -546,12 +609,14 @@ def run_scan(args: argparse.Namespace, collect: bool = False):
               f"({', '.join(module_errors)}){C_RESET}", file=sys.stderr)
     _write_output(all_findings, args, chains=chains, summary=summary, delta=delta,
                   base=base, network=network, agentic_usage=agentic_usage,
-                  agentic_delta=agentic_delta)
+                  agentic_delta=agentic_delta,
+                  compliance=(compliance_block.to_dict()
+                              if compliance_block is not None else None))
 
     fail_on   = getattr(args, "fail_on", "high")
     fail_sevs = _FAIL_SEVERITIES.get(fail_on, {"CRITICAL", "HIGH"})
-    if ingest_error:
-        exit_code = 2                                   # malformed import = config failure
+    if ingest_error or compliance_error:
+        exit_code = 2                    # malformed import / compliance = config failure
     elif any(f.get("severity") in fail_sevs for f in _fail_on_findings(args, all_findings)):
         exit_code = 1
     else:
@@ -684,6 +749,7 @@ def _write_output(
     network: Optional[dict] = None,
     agentic_usage: Optional[dict] = None,
     agentic_delta: Optional[dict] = None,
+    compliance: Optional[dict] = None,
 ) -> None:
     from reporter import JsonReporter, HtmlReporter, MarkdownReporter, SarifReporter
     base = base or _compute_base(args)
@@ -705,6 +771,10 @@ def _write_output(
         data["agentic_usage"] = agentic_usage
     if agentic_delta is not None:
         data["agentic_delta"] = agentic_delta
+    # Layer 3 (compliance, §J): present only with --compliance on — omitted
+    # entirely when off so every report stays byte-identical (§J.7).
+    if compliance is not None:
+        data["compliance"] = compliance
     # HTML is always generated
     path = HtmlReporter().save(data, f"{base}.html")
     log.info("%s[+] HTML  : %s%s", C_GREEN, path, C_RESET)
@@ -869,6 +939,21 @@ Examples:
         help=("Merge findings from an external report (SARIF 2.1.0 or AWPTF native JSON). "
               "Repeatable. Imported findings are marked source=imported / suspected and are "
               "never auto-confirmed."),
+    )
+    parser.add_argument(
+        "--compliance", default=None, metavar="NAMES",
+        help=("Map findings onto compliance framework controls (Layer 3; "
+              "docs/AGENTIC_DESIGN.md §J). Comma-separated framework names, or "
+              "'all' for every loaded catalog. Unknown name, malformed catalog, "
+              "or 'all' with no catalog = exit 2. Off by default; does not "
+              "require --agentic. Not legal advice."),
+    )
+    parser.add_argument(
+        "--compliance-catalog", action="append", default=None,
+        metavar="PATH", dest="compliance_catalog",
+        help=("Load an operator compliance catalog (data-only YAML/JSON; §J.2). "
+              "Repeatable; replaces the config.yaml compliance.catalog_paths list "
+              "and any catalog with the same framework slug."),
     )
     parser.add_argument(
         "--delta", action="store_true", default=False,
@@ -1341,6 +1426,20 @@ def main() -> int:
     rc = _agentic_guard(args)
     if rc:
         return rc
+
+    # Compliance layer (Layer 3, §J.5): catalogs are loaded and the requested
+    # frameworks resolved at run start, before any target request. A malformed
+    # catalog, an unknown framework or "--compliance all" with no catalog loaded
+    # is a configuration error (exit 2).
+    if getattr(args, "compliance", None):
+        try:
+            args._compliance_frameworks, args._compliance_catalog_paths = \
+                _compliance_frameworks(args)
+        except CatalogError as exc:
+            log.error("compliance configuration rejected: %s", exc)
+            return 2
+    elif getattr(args, "compliance_catalog", None):
+        log.warning("--compliance-catalog has no effect without --compliance")
 
     # Out-of-band approval: one helper action, no scan and no target request.
     if args.agentic_approve_action:
