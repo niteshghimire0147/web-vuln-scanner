@@ -15,7 +15,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        python-version: ["3.9", "3.10", "3.11", "3.12", "3.13"]
+        python-version: ["3.10", "3.11", "3.12", "3.13"]
     steps:
       - uses: actions/checkout@v4
 
@@ -52,7 +52,7 @@ jobs:
           python-version: "3.12"
       - run: pip install bandit
       - name: Bandit (medium+ severity fails the build)
-        run: bandit -r core modules reporter utils main.py -ll
+        run: bandit -r core modules reporter utils agentic automation ingest main.py -ll
 
   docker:
     name: Docker image builds
