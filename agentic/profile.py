@@ -23,7 +23,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field
-from typing import Any, List, Optional
+from typing import Any, Dict, List, Optional
 
 import yaml
 
@@ -67,8 +67,12 @@ _ALLOWED_KEYS = {
     "allow_hosts", "block_hosts", "max_steps", "max_tool_calls",
     "max_wall_seconds", "max_llm_tokens", "tool_timeout_seconds",
     "evidence_retention_days", "evidence_max_bytes", "api_key_env",
-    "base_url", "model", "agentic_profile",
+    "base_url", "model", "agentic_profile", "pricing",
 }
+
+# Price-table keys (agentic.pricing). Operator-configured only: an absent or
+# incomplete table keeps ``estimated_cost`` null — never fabricated (§E).
+_PRICING_KEYS = ("input_per_1m", "output_per_1m")
 
 
 class ProfileError(ValueError):
@@ -91,6 +95,7 @@ class AgenticProfile:
     api_key_env: str = DEFAULT_API_KEY_ENV
     base_url: Optional[str] = None
     model: Optional[str] = None
+    pricing: Optional[Dict[str, Optional[float]]] = None   # {"input_per_1m", "output_per_1m"}
     agentic_profile: Optional[str] = None     # nested path (automation block only)
 
 
@@ -143,6 +148,38 @@ def _optional_str(value: Any, name: str) -> Optional[str]:
     if not isinstance(value, str) or not value.strip():
         raise ProfileError(f"{name} must be a non-empty string or null")
     return value.strip()
+
+
+def _pricing(value: Any, name: str = "pricing") -> Optional[Dict[str, Optional[float]]]:
+    """Validate the optional LLM price table (``input_per_1m`` / ``output_per_1m``).
+
+    Values may be ``null`` (not configured). A table with both values null — or
+    no table at all — yields ``None``: ``estimated_cost`` then stays ``null``
+    (docs/AGENTIC_DESIGN.md §E; never fabricated).
+    """
+    if value is None:
+        return None
+    if not isinstance(value, dict):
+        raise ProfileError(f"{name} must be a mapping")
+    for key in value:
+        if str(key) not in _PRICING_KEYS:
+            raise ProfileError(
+                f"unknown {name} key '{key}'; allowed: {list(_PRICING_KEYS)}"
+            )
+    table: Dict[str, Optional[float]] = {}
+    for key in _PRICING_KEYS:
+        raw = value.get(key)
+        if raw is None:
+            table[key] = None
+            continue
+        if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+            raise ProfileError(f"{name}.{key} must be a number or null")
+        if float(raw) < 0:
+            raise ProfileError(f"{name}.{key} must be >= 0")
+        table[key] = float(raw)
+    if table.get("input_per_1m") is None and table.get("output_per_1m") is None:
+        return None
+    return table
 
 
 def parse_agentic_profile(data: Any) -> AgenticProfile:
@@ -203,6 +240,8 @@ def parse_agentic_profile(data: Any) -> AgenticProfile:
         profile.model = _optional_str(data["model"], "model")
     if "agentic_profile" in data:
         profile.agentic_profile = _optional_str(data["agentic_profile"], "agentic_profile")
+    if "pricing" in data:
+        profile.pricing = _pricing(data["pricing"])
     return profile
 
 

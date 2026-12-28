@@ -115,7 +115,14 @@ replaces the finding-level fingerprint.
   total_tokens, estimated_cost, provider, model}` — **omitted entirely when
   `--agentic` is off**; JSON/SARIF then byte-identical to v2.1.3. Present in
   SARIF run properties when on; `verification_status` of agentic findings is
-  unchanged in SARIF.
+  unchanged in SARIF. **Implemented (Phase 3):** the block now carries the real
+  numbers, aggregated from the run's recorded LLM exchanges by the orchestrator
+  (`agentic/orchestrator.py`); `estimated_cost` is computed from the operator
+  price table `agentic.pricing` and is `null` when that table is absent or
+  incomplete (never fabricated); with `--agentic` on and no orchestrator run the
+  block stays present with zeros. A replay computes its block from the replayed
+  exchanges with the replay run's own profile (§0.5/§0.6 notes,
+  docs/AGENTIC.md §13.8).
 - **`estimated_cost`** — from an operator-configured price table; **`null` when
   not configured**; never fabricated.
 - **Per-tool-call timeout**, independent of the wall-clock budget; on timeout →
@@ -349,6 +356,24 @@ rationale, depends_on[]}`. The planner cannot downgrade a tool's `side_effect`;
 `depends_on` must be acyclic and backward-referencing; `inputs` must pass the
 tool's `validate_inputs`.
 
+**Implemented (Phase 3).** `agentic/plan.py` (`Plan`, `PlanStep`, `parse_plan`,
+`validate_plan`, `tool_catalog`, `coverage_summary`), `agentic/planner.py`
+(`Planner`: prompt with a `<<<TARGET DATA … DATA>>>` untrusted block, one
+retry with the validation errors fed back, `PlanInvalid` on the second
+failure, `BudgetExceeded` when the LLM token budget is spent,
+`LLMProviderError` from the client), `agentic/evaluator.py` (its optional
+`next_plan` goes through the same `plan_from_dict`/`validate_plan`) and
+`agentic/llm_client.py` (`LLMConfig.from_profile`: `base_url` + `model`
+required → `LLMConfigError` at run start; `api_key_env` default
+`AGENTIC_API_KEY`, read from the environment only; `estimate_cost` → `None`
+unless both price entries are configured). Only `steps` is read from the model
+reply; `run_id`/`goal`/`seed` are filled by the orchestrator. `validate_plan`
+rejects: unknown/disabled tool, admin path or unknown action pair
+(`classify_action` → `deny`), a `side_effect` downgrade against
+`classify_action`, invalid `inputs`, self/forward/unknown `depends_on`,
+non-contiguous steps, an empty goal, a non-int seed and more steps than the
+remaining `max_steps`.
+
 ## 0.6 Anti-hallucination gate (Phase 3)
 A finding is admitted only if a deterministic extractor locates the claimed
 signal verbatim (or via a fixed parse) inside a real evidence entry for that
@@ -356,6 +381,28 @@ run. Pass → handed to `core/verification.py` as `suspected`; verification may
 raise to `confirmed` only by its existing criteria. Fail → dropped or
 `unverified`, never `confirmed`. No LLM assertion ever becomes a finding on its
 own; the LLM only selects the next tool.
+
+**Implemented (Phase 3).** `agentic/anti_hallucination.py` (`admit`,
+`admit_all`, `AdmitResult{admitted, reason, verification_status_hint,
+extractor, evidence_ref}`). It imports no LLM client / planner / evaluator and
+makes no call of any kind: an LLM verdict — even a mocked "confirmed" — cannot
+admit a finding (proven by `agentic/tests/test_anti_hallucination.py`, including
+an AST import scan). The evidence entry is read by `evidence_ref` then
+`evidence_refs`, must exist and must carry the same `run_id`; only the stored
+`response.body_excerpt` is inspected. Extractors: `sqli` →
+`modules.false_positive_filter.FalsePositiveFilter.evaluate_sqli` (DB error
+signature in the body), `xss` → `FalsePositiveFilter.evaluate_xss` (payload
+unencoded in the body), `generic` → the finding's `evidence` field verbatim in
+the body — the existing validators are reused, not re-implemented. The hint is
+only ever `suspected` or `unverified`. The executor applies the gate to every
+finding a tool returns before it enters the finding set: admitted findings are
+set to `suspected` and handed to `core/verification.py`; refused findings are
+recorded as `unverified` with the reason (the run record's `findings_summary`
+keeps per-module admitted/dropped counts and drop reasons). Because the shipped
+modules put a human-readable proof line in `evidence`, only SQLi/XSS findings
+are admitted in Phase 3; per-class extractors for the other classes (parsing
+the `evidence` claim) are Phase 4 work inside `agentic/` only. The 512-char
+redacted `body_excerpt` cap (§G.1) still bounds what an extractor can see.
 
 ## Data model (extend, don't replace)
 Findings keep the existing schema and add optional fields: `source`
@@ -368,7 +415,12 @@ Findings keep the existing schema and add optional fields: `source`
 `tool_registry`, `classify_action`, `evidence_store`. Phase 2:
 `approval` (gate + §H.2 queue), `budget`, `profile`, `storage`,
 `coverage` (§H.1), `replay` (run records, state ledger, replay/§D delta,
-`agentic_usage`). Phase 3 adds the orchestrator in the same package.
+`agentic_usage`). Phase 3: `llm_client`, `plan`, `planner`, `anti_hallucination`,
+`executor`, `evaluator`, `orchestrator` (the loop, the replay adapters and
+`OrchestratorResult`), plus the additive CLI wiring and the `--fail-on-include`
+filter in `main.py`.
 `compliance/` (v2), `core/scope.py` (new), and additive flags in `main.py`. No
 existing directory is reorganized; no existing schema, exit code, or report
-changes when the new features are off.
+changes when the new features are off (with `--agentic` off, JSON and SARIF are
+byte-identical to `fdcebde` after normalising wall-clock fields —
+docs/AGENTIC.md §13.9).

@@ -180,3 +180,29 @@ def test_shipped_config_yaml_agentic_block_is_schema_valid():
     assert p.evidence_max_bytes == 104857600
     assert p.block_hosts == [".gov", ".gov.cn", ".edu", ".edu.cn"]
     assert p.allow_hosts == []
+    assert p.pricing is None                 # shipped config leaves the price table null
+
+
+# ── Phase 3: optional LLM price table (agentic.pricing, §E) ──────────────────
+
+def test_pricing_table_is_validated_and_normalised():
+    p = parse_agentic_profile({"pricing": {"input_per_1m": 3, "output_per_1m": 15.0}})
+    assert p.pricing == {"input_per_1m": 3.0, "output_per_1m": 15.0}
+    assert parse_agentic_profile(
+        {"pricing": {"input_per_1m": None, "output_per_1m": None}}).pricing is None
+    assert parse_agentic_profile({"pricing": None}).pricing is None
+    # an incomplete table is kept as-is; the client keeps estimated_cost null
+    assert parse_agentic_profile({"pricing": {"input_per_1m": 1.0}}).pricing == {
+        "input_per_1m": 1.0, "output_per_1m": None}
+
+
+@pytest.mark.parametrize("bad", [
+    {"input_per_1m": 1.0, "output_per_1m": 1.0, "other": 1},
+    {"input_per_1m": "3"},
+    {"input_per_1m": True},
+    {"input_per_1m": -1},
+    [1, 2],
+])
+def test_invalid_pricing_tables_are_rejected(bad):
+    with pytest.raises(ProfileError):
+        parse_agentic_profile({"pricing": bad})

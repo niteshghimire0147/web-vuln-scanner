@@ -1,7 +1,7 @@
 # Clean-room attestation
 
-**Scope:** AWPTF v2.1.3 hybrid platform, Layer 2 (agentic plane), Phases 1
-and 2 — `agentic/`, `core/scope.py`, the additive agentic hooks in `main.py`,
+**Scope:** AWPTF v2.1.3 hybrid platform, Layer 2 (agentic plane), Phases 1, 2
+and 3 — `agentic/`, `core/scope.py`, the additive agentic hooks in `main.py`,
 `automation/profile_loader.py`, `reporter/sarif_reporter.py`, the `agentic:`
 block in `config.yaml` and the tests under `agentic/tests/`.
 
@@ -9,7 +9,10 @@ block in `config.yaml` and the tests under `agentic/tests/`.
 **Date:** 2026-12-28.
 **Updated per phase:** Phase 1 — initial attestation; Phase 2 — extended to
 cover the safety architecture (approval gate/queue, budget, evidence store,
-coverage ledger, full-traffic capture, run records/replay, `agentic_usage`).
+coverage ledger, full-traffic capture, run records/replay, `agentic_usage`);
+Phase 3 — extended to cover the orchestrator loop (LLM client, plan schema,
+planner, anti-hallucination gate, executor, evaluator, orchestrator, replay
+mode, CLI wiring).
 
 ## Attestation
 
@@ -40,6 +43,11 @@ implementation, work stops and the operator is asked (docs/AGENTIC_DESIGN.md
 | Recording HTTP client wrapper | `agentic/tools/awptf_scan_tool.py` (`RecordingSession`) | standard decorator / proxy pattern over an HTTP session |
 | Host block list checked before an allow list | `core/scope.py` | standard deny-first network egress policy |
 | SARIF 2.1.0 run properties for run-level metadata | `reporter/sarif_reporter.py` | OASIS SARIF 2.1.0 specification (public standard) |
+| Requiring machine-checkable support before an automated claim is accepted (claims located verbatim in captured evidence) | `agentic/anti_hallucination.py` | general verification / grounded-claim checking practice in natural-language and security-tooling literature (a claim must be supported by the recorded evidence; the checker is deterministic) |
+| Re-deriving authorisation at the enforcement point instead of trusting an upstream plan | `agentic/executor.py` | classic defence-in-depth / reference-monitor practice (check the capability at use, not only at request) |
+| Marking target-derived text as untrusted data with explicit delimiters in a model prompt | `agentic/planner.py`, `agentic/evaluator.py` | prompt-injection mitigation guidance (OWASP Top 10 for LLM Applications, LLM01: delimiting and labelling untrusted input) |
+| Cooperative cancellation by signal flag (finish the in-flight operation, then stop) | `agentic/orchestrator.py` | standard POSIX signal-handling / graceful-shutdown pattern |
+| Schema-validated, retried model output (reject, feed the errors back once, then fail closed) | `agentic/planner.py`, `agentic/evaluator.py` | common structured-output validation pattern (schema validation with a bounded retry) |
 
 ## Provenance of the design document
 
@@ -50,10 +58,21 @@ and the public sources above. It is not derived from any vendor document.
 ## Verification
 
 * All new code lives under `agentic/`, `core/scope.py` (created in Phase 1) and
-  the additive hooks named at the top; no existing deterministic-core file was
-  reorganised and no report schema changed with `--agentic` off.
-* The new modules and tests are original: unit tests use `pytest` + `responses`
-  and a local fixed HTTP target for the report-identity check; no third-party
-  test fixtures were copied.
+  the additive hooks named at the top (`main.py`, `automation/profile_loader.py`,
+  `reporter/sarif_reporter.py`, `config.yaml`); no existing deterministic-core
+  file was reorganised and no report schema changed with `--agentic` off.
+* Phase 3 adds the modules `agentic/llm_client.py`, `plan.py`, `planner.py`,
+  `anti_hallucination.py`, `executor.py`, `evaluator.py`, `orchestrator.py`
+  (all under `agentic/`) and the additive CLI wiring in `main.py`; the
+  deterministic core (`core/verification.py`, `core/result_collector.py`,
+  `core/scanner_engine.py`, `modules/`, `reporter/*`) is unchanged.
+* The new modules and tests are original: unit tests use `pytest` + `responses`,
+  scripted in-memory model clients and a local fixed HTTP target; the Phase 3
+  end-to-end test runs a mock target and a mock OpenAI-compatible endpoint on
+  127.0.0.1. No third-party test fixtures were copied.
+* With `--agentic` off, the JSON and SARIF reports are byte-identical to the
+  pre-Phase-3 commit `fdcebde` after normalising wall-clock fields only (checked
+  against a read-only `git worktree` checkout of that commit —
+  docs/AGENTIC.md §13.9).
 * Dependencies are unchanged: the standard library, `requests`,
   `beautifulsoup4`, `PyYAML` (and `pytest`, `responses` for the tests).

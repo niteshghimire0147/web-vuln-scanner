@@ -60,6 +60,12 @@ agentic:
   base_url: null
   api_key_env: AGENTIC_API_KEY
   model: null
+  # Optional price table for agentic_usage.estimated_cost (USD per 1M tokens).
+  # Leave the values null (or omit the block) to keep estimated_cost null —
+  # the cost is never fabricated.
+  pricing:
+    input_per_1m: null
+    output_per_1m: null
   # Evidence store: retention window and per-run total-size cap (bytes).
   evidence_retention_days: 30
   evidence_max_bytes: 104857600   # 100 MB

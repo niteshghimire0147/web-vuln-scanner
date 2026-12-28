@@ -18,10 +18,11 @@ import sys
 import os
 import json
 import time
+import secrets
 import argparse
 from datetime import datetime
 from typing import Optional
-from urllib.parse import urlparse
+from urllib.parse import urlparse, urlsplit
 
 sys.path.insert(0, os.path.dirname(__file__))
 
@@ -57,10 +58,18 @@ from automation             import (load_profile, AutomationRunner, ScanOutcome,
                                     normalize_target)
 from automation             import state as _auto_state
 from automation.execution_history import worst_exit_code
-from agentic.approval       import ApprovalError, approve_action
+from agentic.approval       import ApprovalController, ApprovalError, approve_action
 from agentic.profile        import (AgenticProfile, load_agentic_profile,
+                                    parse_agentic_profile,
                                     ProfileError as AgenticProfileError)
 from agentic                import replay as _agentic_replay
+from agentic.budget         import Budget
+from agentic.coverage       import CoverageLedger
+from agentic.evidence_store import EvidenceStore
+from agentic.llm_client     import LLMConfig, LLMConfigError, OpenAICompatibleClient
+from agentic.orchestrator   import Orchestrator, ReplayClientAdapter, replay_registry
+from agentic.planner        import DEFAULT_GOAL as AGENTIC_GOAL
+from agentic.tool_registry  import ToolRegistry
 
 log = get_logger(__name__)
 
@@ -446,6 +455,21 @@ def run_scan(args: argparse.Namespace, collect: bool = False):
             print(f"  {C_CYAN}LLM review     : {reviewed} finding(s) reviewed "
                   f"({mode}){C_RESET}", file=sys.stderr)
 
+    # Agentic plane (Phase 3): the orchestrator runs after the native pipeline,
+    # with the native findings as planner context. It never fails the scan —
+    # provider errors and internal failures are logged and the loop stops
+    # (docs/AGENTIC_DESIGN.md §0.2, §0.6, §E). With --agentic off nothing here
+    # runs and the report stays byte-identical to v2.1.3.
+    agentic_result = None
+    if getattr(args, "agentic", False):
+        agentic_result = _run_agentic_plane(
+            args, all_findings, session,
+            rate_limiter=netctx[0] if netctx is not None else None)
+        if agentic_result is not None:
+            all_findings = _merge_agentic_findings(all_findings, agentic_result.findings)
+            if agentic_result.findings:
+                _recount_summary(summary, all_findings)
+
     _print_summary(all_findings, elapsed)
     vc = summary.get("verification_counts", {})
     if all_findings:
@@ -482,8 +506,9 @@ def run_scan(args: argparse.Namespace, collect: bool = False):
     agentic_usage: Optional[dict] = None
     agentic_delta: Optional[dict] = None
     if getattr(args, "agentic", False):
-        agentic_usage = _agentic_replay.agentic_usage_block(
-            getattr(args, "_agentic_profile", None))
+        agentic_usage = (agentic_result.agentic_usage if agentic_result is not None
+                         else _agentic_replay.agentic_usage_block(
+                             getattr(args, "_agentic_profile", None)))
         if getattr(args, "delta", False):
             agentic_delta = _compute_agentic_delta(args, all_findings)
             if agentic_delta.get("available"):
@@ -527,7 +552,7 @@ def run_scan(args: argparse.Namespace, collect: bool = False):
     fail_sevs = _FAIL_SEVERITIES.get(fail_on, {"CRITICAL", "HIGH"})
     if ingest_error:
         exit_code = 2                                   # malformed import = config failure
-    elif any(f.get("severity") in fail_sevs for f in all_findings):
+    elif any(f.get("severity") in fail_sevs for f in _fail_on_findings(args, all_findings)):
         exit_code = 1
     else:
         exit_code = 0
@@ -579,6 +604,12 @@ def _compute_agentic_delta(args: argparse.Namespace, findings: list) -> dict:
     """
     out_dir = _output_dir()
     state = _agentic_replay.load_state(out_dir)
+    current_run = getattr(args, "_agentic_run_id", None)
+    if current_run:
+        # The orchestrator appends this run's own summary line before the delta is
+        # computed; the delta compares against the PREVIOUS run, so skip it.
+        state = dict(state, runs=[r for r in (state.get("runs") or [])
+                                  if isinstance(r, dict) and r.get("run_id") != current_run])
     previous = _agentic_replay.previous_run(state, target=args.url)
     agentic = [f for f in findings if f.get("source") == "agentic"]
     current = {
@@ -951,20 +982,234 @@ def _agentic_guard(args: argparse.Namespace) -> int:
 
 
 def _agentic_profile(args: argparse.Namespace) -> AgenticProfile:
-    """Load the agentic profile for this run and apply ``--agentic-max-steps``.
+    """The effective agentic profile for this run.
 
-    Raises :class:`agentic.profile.ProfileError` for a malformed or unsafe
-    profile (the caller maps that to exit code 2). See docs/AGENTIC_DESIGN.md
-    §E and §H.3.
+    Precedence: CLI flags > ``--agentic-profile`` > the ``config.yaml``
+    ``agentic:`` block > schema defaults. A ``--agentic-profile`` file is the
+    whole profile and wins; without it the effective profile is built from the
+    ``agentic:`` block of config.yaml. ``--agentic-max-steps`` overrides the
+    budget cap last. Raises :class:`agentic.profile.ProfileError` for a
+    malformed or unsafe profile (the caller maps that to exit code 2).
+    See docs/AGENTIC_DESIGN.md §E and §H.3.
     """
     if getattr(args, "agentic_profile", None):
         profile = load_agentic_profile(args.agentic_profile)
     else:
-        profile = AgenticProfile()
+        block = load_config().get("agentic", None)
+        profile = parse_agentic_profile(block if isinstance(block, dict) else {})
     max_steps = getattr(args, "agentic_max_steps", None)
     if max_steps is not None:
         profile.max_steps = int(max_steps)
     return profile
+
+
+def _agentic_llm_config(args: argparse.Namespace) -> LLMConfig:
+    """Validate the LLM provider config at run start (docs §F.2).
+
+    ``base_url`` and ``model`` must be configured and the API key environment
+    variable must be set: a live ``--agentic`` run fails with exit code 2 before
+    any target request rather than mid-run. Raises
+    :class:`agentic.llm_client.LLMConfigError` otherwise.
+    """
+    profile = getattr(args, "_agentic_profile", None) or AgenticProfile()
+    config = LLMConfig.from_profile(profile)
+    if not str(os.environ.get(config.api_key_env, "") or "").strip():
+        raise LLMConfigError(
+            f"missing API key: set the {config.api_key_env} environment variable "
+            "(the key is read from the environment only)")
+    return config
+
+
+# ── Agentic plane (Phase 3): CLI wiring for the orchestrator ─────────────────
+
+def _agentic_run_id() -> str:
+    """A run id for this orchestrator run: ``run-<UTC stamp>-<6 hex>``."""
+    return "run-" + time.strftime("%Y%m%dT%H%M%SZ", time.gmtime()) + "-" + secrets.token_hex(3)
+
+
+def _agentic_modules(args: argparse.Namespace) -> list:
+    """The enabled module set for the run's tool registry (§E)."""
+    raw = getattr(args, "modules", None)
+    if isinstance(raw, list):
+        return list(raw)
+    text = str(raw or "").strip().lower()
+    if not text or text == "all":
+        return enabled_modules()
+    return [m.strip().lower() for m in text.split(",") if m.strip()]
+
+
+def _agentic_registry(args: argparse.Namespace) -> ToolRegistry:
+    """The agentic tool registry: restricted to the enabled module set (§E)."""
+    return ToolRegistry(_agentic_modules(args))
+
+
+def _agentic_scope(args: argparse.Namespace) -> list:
+    """The authorised scope for a live agentic run (docs §E, §F.1).
+
+    CLI ``--agentic --url`` -> the URL's origin only, same-origin; an automation
+    profile -> its ``authorization.scope`` list, which the agentic plane cannot
+    widen.
+    """
+    explicit = getattr(args, "_agentic_scope", None)
+    if explicit:
+        return [str(entry) for entry in explicit]
+    if getattr(args, "automation", None):
+        scope = _agentic_replay_scope(args)
+        if scope:
+            return scope
+    parts = urlsplit(str(getattr(args, "url", "") or ""))
+    if parts.scheme and parts.netloc:
+        return [f"{parts.scheme.lower()}://{parts.netloc}"]
+    return []
+
+
+def _agentic_evidence_summary(findings: list) -> dict:
+    """What the planner sees of the native scan: counts, modules and titles.
+
+    Titles are target-derived text and are treated as untrusted data by the
+    planner prompt (they are wrapped in the TARGET DATA block).
+    """
+    titles = []
+    for finding in findings[:40]:
+        title = str(finding.get("title") or "").strip()
+        if title:
+            titles.append(title[:200])
+    return {
+        "source": "native_scan",
+        "findings_total": len(findings),
+        "titles": titles,
+        "verification_counts": verification_counts(findings) if findings else {},
+    }
+
+
+def _run_agentic_plane(args: argparse.Namespace, native_findings: list, session,
+                       rate_limiter=None, registry=None, output_dir=None):
+    """Run the agentic loop after the native scan (docs §0.2, §0.6, §E).
+
+    Uses the same rate-limit-guarded session as the native scan. Returns the
+    :class:`agentic.orchestrator.OrchestratorResult`, or ``None`` when the
+    agentic run could not start — the native report is written either way.
+    """
+    profile = getattr(args, "_agentic_profile", None) or AgenticProfile()
+    llm_config = getattr(args, "_agentic_llm_config", None) or LLMConfig.from_profile(profile)
+    out_dir = output_dir or _output_dir()
+    run_id = getattr(args, "_agentic_run_id", None) or _agentic_run_id()
+    args._agentic_run_id = run_id
+    interactive = bool(getattr(args, "agentic_interactive", False))
+    try:
+        orchestrator = Orchestrator(
+            run_id=run_id, goal=AGENTIC_GOAL, target=str(getattr(args, "url", "") or ""),
+            scope=_agentic_scope(args),
+            registry=registry if registry is not None else _agentic_registry(args),
+            budget=Budget.from_profile(profile),
+            llm_client=OpenAICompatibleClient(llm_config),
+            profile=profile,
+            evidence_store=EvidenceStore(
+                run_id, output_dir=out_dir, max_total_bytes=profile.evidence_max_bytes,
+                retention_days=profile.evidence_retention_days),
+            approval_gate=ApprovalController(run_id, interactive=interactive,
+                                            output_dir=out_dir),
+            coverage=CoverageLedger(run_id, output_dir=out_dir,
+                                    retention_days=profile.evidence_retention_days),
+            session=session, rate_limiter=rate_limiter, output_dir=out_dir,
+            evidence_summary=_agentic_evidence_summary(native_findings),
+            interactive=interactive, verbose=bool(getattr(args, "verbose", False)),
+            delay=float(getattr(args, "delay", 0.0) or 0.0))
+    except Exception as exc:                    # the native report is written regardless
+        log.error("agentic plane could not start: %s: %s", type(exc).__name__, exc)
+        return None
+    result = orchestrator.run()
+    _print_agentic_run(result)
+    return result
+
+
+def _print_agentic_run(result) -> None:
+    """One stderr summary line for the agentic run, plus any recorded errors."""
+    usage = result.agentic_usage
+    summary = result.findings_summary
+    cost = usage.get("estimated_cost")
+    cost_text = f"${cost:.6f}" if isinstance(cost, (int, float)) else "n/a"
+    print(f"  {C_BOLD}Agentic run{C_RESET}    : {result.run_id} · stop {result.stop_reason} · "
+          f"{summary.get('admitted', 0)} admitted / {summary.get('dropped', 0)} dropped · "
+          f"{usage.get('llm_calls', 0)} LLM call(s) · "
+          f"{usage.get('total_tokens', 0)} tokens · cost {cost_text}", file=sys.stderr)
+    for error in result.errors:
+        print(f"      {C_YELLOW}agentic: {error}{C_RESET}", file=sys.stderr)
+
+
+def _merge_agentic_findings(native_findings: list, agentic_findings: list) -> list:
+    """Merge admitted agentic findings into the finding set (docs §D).
+
+    Agentic and native findings dedup by the existing
+    ``(type, normalised_url, parameter)`` fingerprint and the **native finding
+    wins** on collision: an agentic duplicate never replaces native evidence.
+    New agentic findings are normalised and CVSS-scored by the same collector
+    the native pipeline uses; the merged report is ordered by fingerprint.
+    """
+    from core.result_collector import _fingerprint
+    taken = {f.get("fp") or _fingerprint(f) for f in native_findings}
+    merged = list(native_findings)
+    if agentic_findings:
+        collector = ResultCollector()
+        for finding in agentic_findings:
+            collector.add(finding, module=finding.get("module", ""))
+        added = []
+        for finding in collector.all():
+            fp = finding.get("fp") or _fingerprint(finding)
+            if fp in taken:
+                continue                        # native evidence wins on collision (§D)
+            taken.add(fp)
+            added.append(finding)
+        # The native pass stripped its internal (``_``-prefixed) keys before the
+        # agentic merge; do the same for the agentic side so no captured body
+        # excerpt ever reaches a report.
+        strip_internal_fields(added)
+        merged.extend(added)
+    merged.sort(key=lambda f: str(f.get("fp") or ""))
+    return merged
+
+
+def _recount_summary(summary: dict, findings: list) -> None:
+    """Refresh the finding-dependent summary fields after an agentic merge."""
+    severity: dict = {}
+    modules: dict = {}
+    scores: list = []
+    for finding in findings:
+        sev = finding.get("severity", "")
+        severity[sev] = severity.get(sev, 0) + 1
+        module = finding.get("module", "")
+        if module:
+            modules[module] = modules.get(module, 0) + 1
+        score = (finding.get("cvss") or {}).get("cvss_score")
+        if score is not None:
+            scores.append(score)
+    summary["total_findings"] = len(findings)
+    summary["severity_counts"] = severity
+    summary["module_counts"] = modules
+    summary["max_cvss"] = max(scores, default=0.0)
+    summary["avg_cvss"] = round(sum(scores) / len(scores), 2) if scores else 0.0
+    summary["verification_counts"] = verification_counts(findings)
+
+
+def _fail_on_findings(args: argparse.Namespace, findings: list) -> list:
+    """The findings that count toward ``--fail-on`` (docs §C).
+
+    * ``native`` (default): native / imported findings only — an agentic finding
+      never counts;
+    * ``agentic``: only agentic findings promoted to ``confirmed`` by the
+      existing verification pipeline;
+    * ``both``: native findings plus confirmed agentic findings.
+    """
+    include = getattr(args, "fail_on_include", "native") or "native"
+    counting = []
+    for finding in findings:
+        if finding.get("source") != "agentic":
+            if include in ("native", "both"):
+                counting.append(finding)
+        elif include in ("agentic", "both") and finding.get("verification_status") == "confirmed":
+            counting.append(finding)
+    return counting
+
 
 
 def run_agentic_approve_action(args: argparse.Namespace) -> int:
@@ -997,25 +1242,51 @@ def _agentic_replay_scope(args: argparse.Namespace) -> list:
 
 
 def run_agentic_replay(args: argparse.Namespace) -> int:
-    """``--agentic-replay <run_id>``: revalidate the recorded run for replay.
+    """``--agentic-replay <run_id>``: replay a recorded run (docs §E).
 
-    Reuses the recorded planner/evaluator responses and approval decisions; no
-    provider call and no target request. The scope is revalidated against the
-    CURRENT target (``--url`` or the automation profile scope) and a mismatch
-    refuses the replay (docs/AGENTIC_DESIGN.md §E).
+    Reuses the recorded planner/evaluator exchanges (``ReplayLLMClient``), the
+    recorded approval decisions (``ReplayApprovalGate``) and the recorded
+    tool-call outcomes (``replay_registry``): no provider call and no request to
+    the target. The scope is revalidated against the CURRENT scope (``--url`` or
+    the automation profile) and a mismatch refuses the replay (exit 2). The
+    recorded run record, state ledger and approval queue are not written to.
+    Exit 0 when the replay completes.
     """
+    out_dir = _output_dir()
     try:
-        result = _agentic_replay.replay(
-            args.agentic_replay, _agentic_replay_scope(args), output_dir=_output_dir())
+        ready = _agentic_replay.replay(args.agentic_replay, _agentic_replay_scope(args),
+                                       output_dir=out_dir)
     except _agentic_replay.ReplayError as exc:
         log.error("%s", exc)
         return 2
-    summary = result.summary()
+    profile = getattr(args, "_agentic_profile", None) or AgenticProfile()
+    recorded_plan = ready.record.plan if isinstance(ready.record.plan, dict) else {}
+    recorded_seed = recorded_plan.get("seed")
+    seed = recorded_seed if isinstance(recorded_seed, int) and not isinstance(recorded_seed, bool) else 0
+    goal = str(recorded_plan.get("goal") or AGENTIC_GOAL)
+    try:
+        orchestrator = Orchestrator(
+            run_id=ready.run_id, goal=goal, target=ready.record.target, seed=seed,
+            scope=list(ready.record.scope),
+            registry=replay_registry(_agentic_registry(args), ready.record),
+            budget=Budget.from_profile(profile),
+            llm_client=ReplayClientAdapter(ready.llm_client),
+            approval_gate=ready.gate, profile=profile, evidence_store=None,
+            coverage=None, output_dir=out_dir, persist=False,
+            verbose=bool(getattr(args, "verbose", False)),
+            delay=float(getattr(args, "delay", 0.0) or 0.0))
+    except (ValueError, KeyError) as exc:
+        log.error("replay refused: %s", exc)
+        return 2
+    result = orchestrator.run()
+    summary = ready.summary()
     print(f"  {C_BOLD}Agentic replay{C_RESET} : run {summary['run_id']} · "
-          f"{summary['tool_calls']} tool call(s) · "
+          f"{len(result.record.tool_calls)} tool call(s) · "
           f"{summary['llm_exchanges']} LLM exchange(s) · "
           f"{summary['approvals']} approval(s) · "
-          f"stop {summary['stop_reason'] or 'none'}", file=sys.stderr)
+          f"stop {result.stop_reason or summary['stop_reason'] or 'none'}", file=sys.stderr)
+    for error in result.errors:
+        print(f"      {C_YELLOW}agentic replay: {error}{C_RESET}", file=sys.stderr)
     return 0
 
 
@@ -1047,6 +1318,14 @@ def main() -> int:
             return 2
         if args.agentic_replay:
             return run_agentic_replay(args)
+        # Live run: the LLM provider config and the API key are validated at run
+        # start, before any target request (docs/AGENTIC_DESIGN.md §F.2). A
+        # replay makes no provider call, so it needs no key.
+        try:
+            args._agentic_llm_config = _agentic_llm_config(args)
+        except LLMConfigError as exc:
+            log.error("agentic LLM configuration rejected: %s", exc)
+            return 2
 
     # Automation mode: the profile supplies the target/modules/etc.
     if args.automation:
@@ -1087,6 +1366,7 @@ def _profile_scan_fn(args: argparse.Namespace):
         ns.automation = None
         ns._automation = True
         ns._profile_name = profile.name
+        ns._agentic_scope = list(profile.scope)
         res = run_scan(ns, collect=True)
         return ScanOutcome(exit_code=res["exit_code"], report_ref=res["base"],
                            findings=res["findings"], summary=res["summary"])
