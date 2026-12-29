@@ -7,7 +7,7 @@
 [![Python](https://img.shields.io/badge/Python-3.10%2B-blue?logo=python)](https://python.org)
 [![OWASP](https://img.shields.io/badge/OWASP-Top%2010%20%7C%20API%20%7C%20AI-red)](https://owasp.org)
 [![MITRE ATT&CK](https://img.shields.io/badge/MITRE-ATT%26CK%20Mapped-orange)](https://attack.mitre.org)
-[![Tests](https://img.shields.io/badge/Tests-526%20passing%2C%201%20skipped-brightgreen)]()
+[![Tests](https://img.shields.io/badge/Tests-1803%20passing%2C%205%20skipped-brightgreen)]()
 [![License](https://img.shields.io/badge/License-MIT-green)](LICENSE)
 [![Authorized Use Only](https://img.shields.io/badge/Use-Authorized%20Testing%20Only-yellow)]()
 
@@ -429,7 +429,6 @@ web-vuln-scanner/
 │
 ├── ingest/                       SARIF / native-JSON report import and normalisation
 ├── automation/                   Declarative profiles, bounded scheduler, state ledger
-├── awptf-web-console/            Separate web front end (FastAPI + React) that runs this scanner
 ├── research/evaluation/          Local DVWA session file (holds a session cookie: do not publish)
 ├── output/                       Generated reports (and recorded DVWA scans)
 │
@@ -446,7 +445,7 @@ web-vuln-scanner/
 │   ├── lfi / cmdi / ssti / xxe   Payload files of the lfi / cmdi / ssti / xxe modules (Phase 8)
 │   └── bac / auth / paths        Appended to the hardcoded lists of bac / auth / info
 │
-├── tests/                        pytest suite (527 tests) with HTTP mocking
+├── tests/                        pytest suite (1803 tests) with HTTP mocking
 ├── .github/workflows/ci.yml      CI: tests (Py 3.10–3.13), bandit, Docker build
 ├── pyproject.toml                Packaging + pytest/coverage/bandit/mypy config
 ├── Dockerfile                    Container image (non-root)
@@ -840,7 +839,7 @@ python main.py -u http://target.com -o myreport --json --markdown
 ## 🧪 Testing
 
 ```
-526 passed, 1 skipped   (scanner)  ·  107 passed (web console back end)  ·  14 passed (web console front end)
+1803 passed, 5 skipped   (scanner)  ·  390 passed (web console back end)  ·  105 passed (web console front end)
 Coverage: 86% of the scanner, statements and branches (pytest --cov)
 ```
 
@@ -1095,7 +1094,7 @@ v2.1.2 precision fixes below.
 
 ## AWPTF Web Console
 
-[`awptf-web-console/`](awptf-web-console/) is a separate application (FastAPI + React) that adds
+The **AWPTF Web Console** is a separate application (FastAPI + React), maintained in its own private repository, that adds
 multi-user access, shared targets, a live scan log, scan comparison, report downloads and an audit trail
 on top of this scanner. It runs the released CLI as a subprocess and never imports scanner code, so
 detection is identical in a pipeline and in the console. Security notes: Argon2id password hashes,
