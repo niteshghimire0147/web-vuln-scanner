@@ -131,7 +131,8 @@ def test_an_admitted_result_is_never_confirmed(tmp_path):
     assert result.to_dict()["verification_status_hint"] == "suspected"
     assert set(EXTRACTORS) == {"sqli", "xss", "header", "crypto", "info", "nmap",
                                "subdomains", "server_analysis", "vuln_lookup",
-                               "browser", "generic"}
+                               "browser", "lfi", "ssti", "xxe", "command_injection",
+                               "generic"}
 
 
 # ── generic fallback: evidence field verbatim in the captured response ───────

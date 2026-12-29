@@ -185,6 +185,30 @@ controls:
           weakness the system must be protected against under Art. 15(5).
           Enforceable for high-risk Annex III systems from 2026-08-02
           (Annex I: 2027-08-02).
+      - type: lfi
+        rationale: >-
+          Local file inclusion lets an attacker read arbitrary files on the
+          system; a vulnerability Art. 15(5) requires the system to be
+          protected against. Enforceable for high-risk Annex III systems from
+          2026-08-02 (Annex I: 2027-08-02).
+      - type: ssti
+        rationale: >-
+          Server-side template injection lets an attacker execute template
+          expressions on the system's server; a cybersecurity weakness under
+          Art. 15(5). Enforceable for high-risk Annex III systems from
+          2026-08-02 (Annex I: 2027-08-02).
+      - type: xxe
+        rationale: >-
+          XML external entity injection lets an attacker read server files
+          through the system's XML parser; an exploitable vulnerability under
+          Art. 15(5). Enforceable for high-risk Annex III systems from
+          2026-08-02 (Annex I: 2027-08-02).
+      - type: command_injection
+        rationale: >-
+          OS command injection lets an attacker execute commands on the
+          system's server; a cybersecurity failure under Art. 15(5).
+          Enforceable for high-risk Annex III systems from 2026-08-02
+          (Annex I: 2027-08-02).
 
   - id: Art.17
     title: "Quality management system"

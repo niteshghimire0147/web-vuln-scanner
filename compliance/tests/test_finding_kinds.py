@@ -2,7 +2,7 @@
 
 Every reachable module → kind pair of the approved dispatch table is asserted
 with the title/type the shipped module actually produces; the set of kinds the
-table reaches must equal the 16 mappable kinds (``"other"`` stays the fallback).
+table reaches must equal the 20 mappable kinds (``"other"`` stays the fallback).
 """
 import os
 import sys
@@ -87,12 +87,21 @@ REACHABLE_CASES = [
     ("vuln-lookup", {"module": "vuln_lookup", "type": "known_vulnerability",
                      "title": "Known vulnerability: Apache 2.4.49"},
      "known_vulnerability"),
+    # Phase 8 (§L.3): the four new injection modules.
+    ("lfi", {"module": "lfi", "type": "Local File Inclusion",
+             "title": "Local File Inclusion via URL parameter 'file'"}, "lfi"),
+    ("ssti", {"module": "ssti", "type": "Server-Side Template Injection",
+              "title": "Server-Side Template Injection via URL parameter 'q'"}, "ssti"),
+    ("xxe", {"module": "xxe", "type": "XML External Entity Injection",
+             "title": "XML External Entity Injection via 'xml'"}, "xxe"),
+    ("cmdi", {"module": "cmdi", "type": "Command Injection",
+              "title": "Command Injection via 'host'"}, "command_injection"),
 ]
 
 
 def test_vocabulary_is_closed_and_unique():
-    assert len(FINDING_KINDS) == 17
-    assert len(set(FINDING_KINDS)) == 17
+    assert len(FINDING_KINDS) == 21
+    assert len(set(FINDING_KINDS)) == 21
     assert "other" in FINDING_KINDS
     assert "other" not in MAPPABLE_KINDS
     assert set(MAPPABLE_KINDS) == set(FINDING_KINDS) - {"other"}

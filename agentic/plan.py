@@ -58,6 +58,11 @@ TOOL_ACTION_KINDS: Dict[str, Tuple[str, ...]] = {
     "vuln_lookup": ("lookup",),
     # Phase 6 (§K.1): agentic-only, read-only browser render.
     "browser":    ("render",),
+    # Phase 8 (§L.4): native injection modules, GET-only in this release.
+    "lfi":        ("get_inject", "post_form"),
+    "ssti":       ("get_inject", "post_form"),
+    "xxe":        ("get_inject", "post_form"),
+    "cmdi":       ("get_inject", "post_form"),
 }
 
 _TOOL_DESCRIPTIONS: Dict[str, str] = {
@@ -81,6 +86,18 @@ _TOOL_DESCRIPTIONS: Dict[str, str] = {
     "browser": ("render one in-scope URL in headless Chromium and inspect the rendered "
                 "page — HTML, same-origin JS secrets, third-party scripts, DOM-XSS "
                 "signals, forms, cookie names (agentic-only, read-only, needs Playwright)"),
+    "lfi": ("local file inclusion (path traversal) over URL parameters and GET forms — "
+            "uses built-in payloads from data/lfi.txt; custom payloads not supported in "
+            "this release"),
+    "ssti": ("server-side template injection (arithmetic probe + cross-check) over URL "
+             "parameters and GET forms — uses built-in payloads from data/ssti.txt; "
+             "custom payloads not supported in this release"),
+    "xxe": ("XML external entity injection (query-parameter XML only, file-read markers) "
+            "over XML-suggestive URL parameters and GET forms — uses built-in payloads "
+            "from data/xxe.txt; custom payloads not supported in this release"),
+    "cmdi": ("OS command injection — output markers (uid=/gid=/groups=) and timing "
+             "probes (sleep / ping) over URL parameters and GET forms — uses built-in "
+             "payloads from data/cmdi.txt; custom payloads not supported in this release"),
 }
 
 

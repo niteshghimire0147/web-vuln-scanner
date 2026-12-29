@@ -194,3 +194,46 @@ and the public sources above. It is not derived from any vendor document.
   enumerated first; 0 non-timing diffs; `agenticUsage`, `compliance` and every
   `browser_*` marker absent from both trees). No browser code is imported or run
   with `--agentic` off.
+* Phase 8 (batches 8a–8d) adds `modules/lfi_scanner.py`, `modules/ssti_scanner.py`,
+  `modules/xxe_scanner.py`, `modules/cmdi_scanner.py`; the append-only payload
+  extensions in `modules/broken_access_control.py`,
+  `modules/broken_auth_scanner.py` and `modules/info_disclosure.py` plus
+  `utils/payload_loader.py::load_payload_lines`; the `lfi` / `ssti` / `xxe` /
+  `command_injection` gate classes and their claim parsers/extractors in
+  `agentic/anti_hallucination.py`; the `lfi` / `ssti` / `xxe` / `cmdi` rows in
+  `agentic/classify_action.py`, `agentic/plan.py`,
+  `agentic/tools/awptf_scan_tool.py` (incl. the `module`-tag
+  `setdefault`), the additive registration in `main.py` and the four
+  `config.yaml` lines; the four new finding kinds in
+  `compliance/finding_kinds.py` and the additive mapping rows in the three
+  built-in catalogs; and the Phase 8 tests
+  (`tests/test_{lfi,ssti,xxe,cmdi}_scanner.py`,
+  `agentic/tests/test_anti_hallucination_phase8.py` / `..._phase8b.py`,
+  `agentic/tests/test_phase8_wiring.py` / `..._phase8b_wiring.py`,
+  `agentic/tests/test_phase8_e2e.py`, `tests/test_payload_extensions.py`,
+  `compliance/tests/test_phase8_compliance.py`,
+  `tests/test_phase8_byte_identical.py`). `core/verification.py`,
+  `core/result_collector.py`, `core/scanner_engine.py`, `reporter/*`,
+  `.github/workflows/ci.yml` and the console repository are unchanged.
+  **Payload content:** the seven files under `data/` were already in the
+  repository before Phase 8 (last touched in commit `9f65ab9`, 2026-12-11, and
+  `git diff -- data/` is empty in the Phase 8 working tree) — Phase 8 authored
+  no payload file. The module code, the frozen marker tables (`FILE_MARKERS`,
+  `OUTPUT_MARKERS`), the XML-suggestive targeting heuristic, the claim grammars
+  in `agentic/anti_hallucination.py` and the catalog rationales are original
+  work written for this project; the payload strings they act on are universal
+  injection syntax (`../etc/passwd`, `{{7*7}}`,
+  `<!DOCTYPE foo [<!ENTITY xxe SYSTEM "file:///…">]>`, `;id`, `sleep 5`) — no
+  vendor payload list, wordlist, scanner rule set or tool output corpus was
+  copied, and no ARTEX source was read or used (§0.1, attestation above).
+  With `--agentic` off and `--compliance` off the JSON, SARIF, HTML and
+  Markdown reports are byte-identical to tag `v2.1.3-agentic-phase6`
+  (`9301b17`) for the fixed argv `--modules headers,crypto --threads 1 --delay 0
+  --json --sarif --markdown` — verified against a real
+  `git worktree add --detach` checkout (differing fields enumerated first; 13
+  JSON wall-clock leaves, one SARIF `endTimeUtc` leaf and one generated line
+  each in HTML and Markdown; 0 non-timing diffs; `agentic_usage`, `compliance`
+  and every Phase 8 module/finding-type marker absent from both trees). `info`
+  is not part of that argv: its `data/paths.txt` extension changes the request
+  counts by design (the 8c ruling recorded in `docs/AGENTIC_DESIGN.md` §L.2 /
+  §L.7).

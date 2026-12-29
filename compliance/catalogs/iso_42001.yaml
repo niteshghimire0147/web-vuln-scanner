@@ -103,6 +103,26 @@ controls:
           A known vulnerability in an exposed component shows risk treatment is
           not effective against this identified risk (Clause 8.3). First-draft
           mapping.
+      - type: lfi
+        rationale: >-
+          A confirmed local file inclusion flaw shows risk treatment is not
+          effective against this identified risk (Clause 8.3). First-draft
+          mapping.
+      - type: ssti
+        rationale: >-
+          A confirmed server-side template injection flaw shows risk treatment
+          is not effective against this identified risk (Clause 8.3).
+          First-draft mapping.
+      - type: xxe
+        rationale: >-
+          A confirmed XML external entity injection flaw shows risk treatment
+          is not effective against this identified risk (Clause 8.3).
+          First-draft mapping.
+      - type: command_injection
+        rationale: >-
+          A confirmed OS command injection flaw shows risk treatment is not
+          effective against this identified risk (Clause 8.3). First-draft
+          mapping.
 
   - id: "8.4"
     title: "AI system impact assessment (operation)"

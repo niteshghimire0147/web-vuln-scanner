@@ -934,3 +934,136 @@ identical: **0 non-timing diffs**, and `agenticUsage`, `compliance` and every
 `browser_*` finding/module marker are absent from both trees. With `--agentic`
 off no browser code is imported or run and `--modules browser` is the existing
 "Unknown modules" error.
+
+### 13.15 Phase 8 — detection coverage expansion (LFI / SSTI / XXE / CMDi)
+
+**What it is.** A native-detection release (design authority
+`docs/AGENTIC_DESIGN.md` §L): four new `ScannerBase` modules, the three
+payload files that had shipped unused since 2.1.0 wired up, four new finding
+kinds and their additive catalog mappings. **No architecture change** — the
+Layer 2 wrapper, the §0.6 gate, the compliance layer and every report schema
+are reused; `core/` and `reporter/` are untouched and nothing runs with
+`--agentic off` unless the new module is selected.
+
+| module | OWASP | CWE | detection | gate claim (`evidence`) |
+|---|---|---|---|---|
+| `lfi` | A01:2021 | CWE-22 | traversal payload in a URL parameter / GET form → frozen file-content **marker pair** (`passwd`, `win_ini`, `environ`, `systemd`: signature **and** a confirm string) | `lfi: <url> param <param> file <file_id> marker <signature>` |
+| `ssti` | A03:2021 | CWE-1336 | arithmetic probe (`{{7*7}}` → `49`) **and** a cross-check with a different product (`{{7*6}}` → `42`) | `ssti: <url> param <param> expr <expr> result <result>` |
+| `xxe` | A05:2021 | CWE-611 | XML document with an external entity (`<!ENTITY … SYSTEM`) in an **XML-suggestive** URL parameter / GET form → the same marker pair in an XML-ish response | `xxe: <url> param <param> file <file_id> marker <signature>` |
+| `cmdi` | A03:2021 | CWE-78 | `id` output (`uid=<digits>(` **and** `gid=`/`groups=`) **or** a timing probe (baseline → payload → repeat → fast control) | `cmdi: <url> param <param> marker <uid=\|gid=\|groups=>` · `cmdi: <url> param <param> time <payload> delay <seconds>` |
+
+**Limitations, stated up front (§L.0, §L.1.3).** GET-only: no POST body is
+ever submitted from the new modules (`post_form` policy rows are
+`state_changing` and are never executed). XXE is **query-parameter XML only** —
+POST-body XXE, SVG-upload XXE and out-of-band (OAST) XXE are deferred to a
+phase that supports POST flows. SSTI is reflection/arithmetic only
+(time-based SSTI deferred). No DoS payloads, no OAST callbacks, no
+billion-laughs. `cmdi` timings are `suspected` only (a delay is evidence, not
+proof). Payload bounds: `lfi`/`ssti` ≤ 25 payloads per parameter, `xxe` ≤ 5
+payloads per XML-suggestive candidate and ≤ 5 candidates per endpoint,
+`cmdi` ≤ 25 output probes + ≤ 3 timing probes per parameter; one finding per
+(url, parameter).
+
+**Enable it.** `--modules lfi,ssti,xxe,cmdi` (or `--modules all` — the four are
+`true` in `config.yaml`'s `modules:` block). In an agentic run the tools appear
+as `lfi:get_inject` / `ssti:get_inject` / `xxe:get_inject` / `cmdi:get_inject`
+(read-only) and `*:post_form` (state-changing, refused by the approval gate in
+a non-interactive run). `PAYLOAD_MODULES` is **not** extended: a step never
+carries payloads for these modules — they always use their built-in list
+(`resolve_payloads(w, "<module>")` or the module's seed list). `lfi`, `ssti`
+and `xxe` need the crawler (`needs_crawl`); `cmdi` does **not** — its phase-3
+job scans the target URL's own query parameters first (`scan()`), then the
+crawler output if another selected module crawled.
+
+**One detection per module** is asserted end to end against a real loopback
+server (`agentic/tests/test_phase8_e2e.py`): LFI markers on a traversal
+payload, `{{7*7}}`/`{{7*6}}` evaluated by the server, an external-entity
+document answered with `/etc/passwd`, `id` output for `;id`, and a **timing**
+detection against a server that answers 0.4 s late (`TIME_THRESHOLD`
+monkeypatched to 0.3) — each finding admitted by the §0.6 gate at `suspected`
+with its `evidence_ref`, and a benign endpoint producing nothing for any of
+the four.
+
+**Payload files extended (batch 8c, §L.2).** A small helper
+`utils/payload_loader.py::load_payload_lines(name, cap=200)` returns the
+non-comment, non-blank, de-duplicated lines of `data/<name>.txt` (missing file
+→ `[]`, never raises). Three existing modules **append** it to their hardcoded
+list — the hardcoded list stays authoritative and keeps its order:
+
+| module | data file | effect | existing FP guards kept |
+|---|---|---|---|
+| `bac` | `data/bac.txt` | +6 forced-browsing paths (`/admin/users`, `/admin/config`, `/admin/settings`, `/admin/panel`, `/manage`, `/control`), dedupe, cap 200 | query-only rows (`?id=1`, …) are **skipped** — they are parameter probes, not paths, and would turn the site root into a finding |
+| `auth` | `data/auth.txt` | `user:pass` rows appended to `DEFAULT_CREDENTIALS` (split on the first `:`; `admin:` keeps `""`; non-pair rows skipped; dedupe; file cap 50) → 17 merged pairs; attempts per login URL bounded at `MAX_CREDENTIAL_TESTS = 20` (was a hard `[:8]`) | stop-on-first-success, invalid-user comparison and the log-in control unchanged |
+| `info` | `data/paths.txt` | added as `(path, "Path from data/paths.txt", "MEDIUM")`, dedupe, cap 200 | `/robots.txt` and `/sitemap.xml` rows are **skipped** (`EXTRA_PATH_EXCLUSIONS`) — the module deliberately never treats them as sensitive files; the baseline fingerprint and content validators still decide a 200 |
+
+**Probe counts change by design (8c ruling).** A scan that selects these
+modules issues more requests (`info` +18, `bac` +6, `auth` up to 12 more login
+attempts), so the report's `connection_health` request/success counts move with
+them. `info` is therefore **no longer part of the byte-identical argv** — the
+historical guards (`tests/test_browser_byte_identical.py`,
+`tests/test_compliance_byte_identical.py`) and the Phase 8 check use
+`--modules headers,crypto`, the modules Phase 8 does not touch.
+
+**Finding kinds and catalogs (§L.3, §J.3, §J.6).** `FINDING_KINDS` gains `lfi`,
+`ssti`, `xxe`, `command_injection` (21 kinds, **20 mappable**);
+`_MODULE_KINDS` adds `lfi`/`ssti`/`xxe`/`cmdi → command_injection`; the four
+finding `type` strings and title phrases are added to `_TYPE_KINDS` /
+`_TITLE_KEYWORDS` for module-less findings. The three built-in catalogs gain
+the four kinds on their "exploitable kinds" controls only — EU AI Act
+**Art.15** (13 → 17), NIST **ME.2** (13 → 17) and **MG.1.3** (10 → 14), ISO
+**8.3** (10 → 14) — as an additive extension that keeps
+`version: "0.1-proposed"` (operator ruling C4; legal review is what moves a
+catalog to 1.0). Art.15 reports `status="finding"` for a scan that produced any
+of the four; every `ComplianceRef` still either names a real control with its
+catalog rationale or is `control_id: None` with the "no direct obligation"
+rationale — no fabricated mappings.
+
+**Gate extractors (§L.5).** `agentic/anti_hallucination.py` gains the classes
+`lfi`, `ssti`, `xxe` and `command_injection` (module tags `lfi → lfi`,
+`ssti → ssti`, `xxe → xxe`, `cmdi → command_injection`). Each is a fixed parse
+of the finding's `evidence` claim line, verified against the stored evidence
+entry: the frozen file-marker table (lfi/xxe, plus `<!ENTITY … SYSTEM` in the
+xxe payload), the re-derived arithmetic result (ssti), the frozen
+`OUTPUT_MARKERS` of the CMDi module (`uid=` / `gid=` / `groups=`, never part of
+the payload), and the shared **time-based rule** — the finding's
+`measured_delay_seconds` / `delay_threshold_seconds` floats (a `bool` is not a
+number), the payload present in the recorded `request.body_excerpt`, no
+reflection → `suspected`, with the reason stating that the delay was measured by
+the module and is **not re-measured** by the gate. A claim that does not parse
+falls back to the generic verbatim-in-body rule; a mocked "confirmed" verdict
+cannot admit an unsupported finding; the AST import test stays green; hints are
+`suspected` / `unverified` only.
+
+**Agentic wiring (§L.4).** `classify_action`: `(lfi|ssti|xxe|cmdi, get_inject)`
+= `read_only`, `(…, post_form)` = `state_changing`; `TOOL_ACTION_KINDS` and the
+tool descriptions carry the four tools (description says the payloads are
+built-in); `MODULE_SPECS` gains four entries with the conservative
+`side_effect = "state_changing"`; the wrapper now also tags
+`finding.setdefault("module", self.name)` so every agentic finding is routed by
+module tag.
+
+**Byte-identical result (8d).** Baseline is a real detached checkout of tag
+`v2.1.3-agentic-phase6` (`9301b17`):
+`git worktree add --detach <tmp>/baseline v2.1.3-agentic-phase6`, same fixed
+loopback target and argv
+`--modules headers,crypto --threads 1 --delay 0 --json --sarif --markdown`
+(`--agentic` and `--compliance` are off by default — neither flag is passed).
+Differing fields are enumerated first, then only wall-clock fields are
+zeroed — JSON `timestamp`, `generated_at`, `findings[].timestamp`,
+`summary.module_stats.*.seconds` and the two connection-latency fields (13
+leaves), SARIF `runs[0].invocations[0].endTimeUtc`, and the single generated
+line in HTML and in Markdown — and the four reports are identical: **0
+non-timing diffs**. Both runs produce the same seven `headers`/`crypto`
+findings, `agentic_usage`, `agentic_delta` and `compliance` are absent from
+both, and no `lfi`/`ssti`/`xxe`/`cmdi` module or finding-type marker appears in
+either tree's reports. The check is `tests/test_phase8_byte_identical.py`.
+
+**Tests.** `tests/test_{lfi,ssti,xxe,cmdi}_scanner.py` (84 unit tests, mocked
+HTTP; the six CMDi timing tests run against a delayed loopback server),
+`agentic/tests/test_anti_hallucination_phase8.py` and `..._phase8b.py` (44 gate
+tests), `agentic/tests/test_phase8_wiring.py` and `..._phase8b_wiring.py` (26
+wiring/e2e tests), `agentic/tests/test_phase8_e2e.py` (6 loopback e2e),
+`tests/test_payload_extensions.py` (16),
+`compliance/tests/test_phase8_compliance.py` (24),
+`tests/test_phase8_byte_identical.py` (7). Full suite at the 8d STOP:
+**1800 tests, 0 failures, 5 skipped**; `flake8 . --select=E9,F63,F7,F82` clean.

@@ -66,10 +66,34 @@ Extractors (``EXTRACTORS``) — one per finding class (docs §I.1):
   ``browser: host paused <host> from <page url>`` and
   ``browser: out-of-scope websocket <url> from <page url>`` — each verified
   against the recorded excerpt or block line;
+* ``lfi`` — a fixed parse of ``lfi: <url> param <param> file <file_id> marker
+  <signature>`` (Phase 8, §L.5), verified against the frozen ``FILE_MARKERS``
+  table of the LFI module: the file id must be in the table, the signature must
+  be that file's signature, and the signature **and** one of its confirm
+  strings must appear verbatim in the captured response body (the marker pair —
+  a reflected payload contains no marker);
+* ``ssti`` — a fixed parse of ``ssti: <url> param <param> expr <expr> result
+  <result>`` (Phase 8, §L.5): the claimed expression must equal the finding's
+  payload and carry a numeric product ``A*B``, and the claimed result must
+  equal ``str(A*B)`` and appear verbatim in the captured body. The time-based
+  claim shape ``… time <payload> delay <seconds>`` is admitted by the shared
+  time-based rule (measured delay fields of the finding, §L.5);
+* ``xxe`` — a fixed parse of ``xxe: <url> param <param> file <file_id> marker
+  <signature>`` (Phase 8, §L.5): as ``lfi`` (url, frozen file-marker table,
+  marker pair in the captured body), **and** the finding's payload must be an
+  XML document declaring an external entity (``<!ENTITY`` … ``SYSTEM``);
+* ``command_injection`` — a fixed parse of ``cmdi: <url> param <param> marker
+  <uid=|gid=|groups=>`` (Phase 8, §L.5): the marker must be one of the frozen
+  ``OUTPUT_MARKERS`` of the CMDi module, the finding's payload must be non-empty
+  and must not contain the marker, and the marker must appear verbatim in the
+  captured body. The time-based claim shape ``cmdi: … time <payload> delay
+  <seconds>`` is admitted by the shared time-based rule (measured delay fields
+  of the finding, §L.5);
 * ``generic`` — the finding's ``evidence`` field must appear verbatim in the
   captured response body. Also the fallback when a ``header`` / ``crypto`` /
   ``info`` / ``nmap`` / ``subdomains`` / ``server_analysis`` / ``vuln_lookup``
-  finding's ``evidence`` text is not in that class's claim shape.
+  / ``lfi`` / ``ssti`` / ``xxe`` / ``command_injection`` finding's ``evidence``
+  text is not in that class's claim shape.
 
 So native and agentic findings are held to the same evidence criteria. The
 evidence entry is read from the run's evidence store (``agentic/evidence_store``)
@@ -93,6 +117,9 @@ from agentic.evidence_store import (EXCERPT_CAP, HEADERS_SCOPE_ALLOWLIST,
 from agentic.tools.browser_tool import (DOM_XSS_PATTERN_IDS, SECRET_TYPES,
                                         parse_form_tag)
 from modules.false_positive_filter import FalsePositiveFilter
+from modules.cmdi_scanner import OUTPUT_MARKERS as CMDI_OUTPUT_MARKERS
+from modules.lfi_scanner import FILE_MARKERS as LFI_FILE_MARKERS
+from modules.ssti_scanner import PRODUCT_RE as SSTI_PRODUCT_RE
 
 VerificationHint = Literal["suspected", "unverified"]
 
@@ -103,11 +130,14 @@ UNVERIFIED: VerificationHint = "unverified"
 # Finding classes (see ``finding_class``).
 EXTRACTORS: Tuple[str, ...] = ("sqli", "xss", "header", "crypto", "info", "nmap",
                                "subdomains", "server_analysis", "vuln_lookup",
-                               "browser", "generic")
+                               "browser", "lfi", "ssti", "xxe", "command_injection",
+                               "generic")
 
-# Classes whose claim is parsed out of the finding's ``evidence`` text (§I.1, §I.4, §K.3).
+# Classes whose claim is parsed out of the finding's ``evidence`` text
+# (§I.1, §I.4, §K.3, §L.5).
 _CLAIM_CLASSES: Tuple[str, ...] = ("header", "crypto", "info", "nmap", "subdomains",
-                                   "server_analysis", "vuln_lookup", "browser")
+                                   "server_analysis", "vuln_lookup", "browser",
+                                   "lfi", "ssti", "xxe", "command_injection")
 
 # Module tag -> finding class. A module not listed here falls through to the
 # CWE / title heuristics and then to ``generic``.
@@ -115,7 +145,8 @@ _MODULE_CLASSES: Dict[str, str] = {
     "sqli": "sqli", "xss": "xss", "headers": "header", "header": "header",
     "crypto": "crypto", "info": "info", "nmap": "nmap", "subdomains": "subdomains",
     "server_analysis": "server_analysis", "vuln_lookup": "vuln_lookup",
-    "browser": "browser",
+    "browser": "browser", "lfi": "lfi", "ssti": "ssti",
+    "xxe": "xxe", "cmdi": "command_injection",
 }
 
 # Same default parameters the native path uses (modules/false_positive_filter.py).
@@ -189,6 +220,17 @@ def _request_url(entry: Any) -> str:
         return ""
     url = request.get("url")
     return url if isinstance(url, str) else ""
+
+
+def _request_body(entry: Any) -> str:
+    """The captured request body excerpt of an evidence entry ('' when absent)."""
+    if not isinstance(entry, dict):
+        return ""
+    request = entry.get("request")
+    if not isinstance(request, dict):
+        return ""
+    body = request.get("body_excerpt")
+    return body if isinstance(body, str) else ""
 
 
 def headers_scope_of(entry: Any) -> str:
@@ -463,6 +505,80 @@ def _parse_browser_claim(evidence: Any) -> Optional[Dict[str, Any]]:
     return None
 
 
+_LFI_CLAIM_RE = re.compile(
+    r"^lfi: (?P<url>\S+) param (?P<param>\S+) file (?P<file_id>\S+) marker (?P<signature>\S+)$")
+_SSTI_CLAIM_RE = re.compile(
+    r"^ssti: (?P<url>\S+) param (?P<param>\S+) expr (?P<expr>.+?) result (?P<result>\d+)$")
+_SSTI_TIME_CLAIM_RE = re.compile(
+    r"^ssti: (?P<url>\S+) param (?P<param>\S+) time (?P<payload>.+?) "
+    r"delay (?P<delay>\d+(?:\.\d+)?)$")
+
+
+def _parse_lfi_claim(evidence: Any) -> Optional[Dict[str, Any]]:
+    """``lfi`` claim: ``lfi: <url> param <param> file <file_id> marker <signature>`` (§L.5)."""
+    text = evidence.strip() if isinstance(evidence, str) else ""
+    if not text:
+        return None
+    match = _LFI_CLAIM_RE.match(text)
+    if not match:
+        return None
+    return {"kind": "file", "url": match.group("url"), "param": match.group("param"),
+            "file_id": match.group("file_id"), "signature": match.group("signature")}
+
+
+def _parse_ssti_claim(evidence: Any) -> Optional[Dict[str, Any]]:
+    """``ssti`` claim — expression/result, or the shared time-based shape (§L.5)."""
+    text = evidence.strip() if isinstance(evidence, str) else ""
+    if not text:
+        return None
+    match = _SSTI_CLAIM_RE.match(text)
+    if match:
+        return {"kind": "expr", "url": match.group("url"), "param": match.group("param"),
+                "expr": match.group("expr"), "result": match.group("result")}
+    match = _SSTI_TIME_CLAIM_RE.match(text)
+    if match:
+        return {"kind": "time", "url": match.group("url"), "param": match.group("param"),
+                "payload": match.group("payload"), "delay": match.group("delay")}
+    return None
+
+
+_XXE_CLAIM_RE = re.compile(
+    r"^xxe: (?P<url>\S+) param (?P<param>\S+) file (?P<file_id>\S+) marker (?P<signature>\S+)$")
+_CMDI_OUTPUT_CLAIM_RE = re.compile(
+    r"^cmdi: (?P<url>\S+) param (?P<param>\S+) marker (?P<marker>uid=|gid=|groups=)$")
+_CMDI_TIME_CLAIM_RE = re.compile(
+    r"^cmdi: (?P<url>\S+) param (?P<param>\S+) time (?P<payload>.+?) "
+    r"delay (?P<delay>\d+(?:\.\d+)?)$")
+
+
+def _parse_xxe_claim(evidence: Any) -> Optional[Dict[str, Any]]:
+    """``xxe`` claim: ``xxe: <url> param <param> file <file_id> marker <signature>`` (§L.5)."""
+    text = evidence.strip() if isinstance(evidence, str) else ""
+    if not text:
+        return None
+    match = _XXE_CLAIM_RE.match(text)
+    if not match:
+        return None
+    return {"kind": "file", "url": match.group("url"), "param": match.group("param"),
+            "file_id": match.group("file_id"), "signature": match.group("signature")}
+
+
+def _parse_cmdi_claim(evidence: Any) -> Optional[Dict[str, Any]]:
+    """``command_injection`` claim — output marker, or the shared time-based shape (§L.5)."""
+    text = evidence.strip() if isinstance(evidence, str) else ""
+    if not text:
+        return None
+    match = _CMDI_OUTPUT_CLAIM_RE.match(text)
+    if match:
+        return {"kind": "output", "url": match.group("url"), "param": match.group("param"),
+                "marker": match.group("marker")}
+    match = _CMDI_TIME_CLAIM_RE.match(text)
+    if match:
+        return {"kind": "time", "url": match.group("url"), "param": match.group("param"),
+                "payload": match.group("payload"), "delay": match.group("delay")}
+    return None
+
+
 _CLAIM_PARSERS: Dict[str, Any] = {
     "header": _parse_header_claim,
     "crypto": _parse_crypto_claim,
@@ -472,6 +588,10 @@ _CLAIM_PARSERS: Dict[str, Any] = {
     "server_analysis": _parse_server_analysis_claim,
     "vuln_lookup": _parse_vuln_lookup_claim,
     "browser": _parse_browser_claim,
+    "lfi": _parse_lfi_claim,
+    "ssti": _parse_ssti_claim,
+    "xxe": _parse_xxe_claim,
+    "command_injection": _parse_cmdi_claim,
 }
 
 
@@ -913,6 +1033,180 @@ def _extract_browser_form(finding: Dict[str, Any], claim: Dict[str, Any],
                   "rendered HTML")
 
 
+# ── Phase 8 claim extractors (§L.5) ──────────────────────────────────────────
+
+#: Frozen file-content markers of the LFI module: file_id -> (signature, confirms).
+_LFI_MARKERS: Dict[str, Tuple[str, Tuple[str, ...]]] = {
+    file_id: (signature, tuple(confirms))
+    for file_id, signature, confirms, _severity in LFI_FILE_MARKERS
+}
+
+#: Output markers of the command-injection module (the module's frozen table).
+_CMDI_MARKERS: Tuple[str, ...] = CMDI_OUTPUT_MARKERS
+
+
+def _number_in(body: str, value: str) -> bool:
+    """True when *value* appears in *body* as a whole number (not inside a longer one)."""
+    if not body or not value:
+        return False
+    return re.search(rf"(?<!\d){re.escape(value)}(?!\d)", body) is not None
+
+
+def _extract_lfi(finding: Dict[str, Any], entry: Any,
+                 claim: Dict[str, Any]) -> Tuple[bool, str]:
+    """LFI: the frozen file-marker pair (signature + a confirm string) in the body."""
+    body = _response_body(entry)
+    if not body:
+        return False, "no response body captured in the evidence entry"
+    refusal = _require_url(claim.get("url", ""), entry)
+    if refusal:
+        return False, refusal
+    table = _LFI_MARKERS.get(claim.get("file_id", ""))
+    if table is None:
+        return False, f"file id {claim.get('file_id')!r} is not in the frozen marker table"
+    signature, confirms = table
+    if claim.get("signature") != signature:
+        return False, (f"claimed marker {claim.get('signature')!r} is not the signature of "
+                       f"{claim.get('file_id')!r} ({signature!r})")
+    if signature not in body:
+        return False, (f"the claimed file marker {signature!r} does not appear verbatim in "
+                       "the captured response body")
+    if not any(confirm in body for confirm in confirms):
+        return False, (f"the {claim.get('file_id')!r} marker pair is incomplete: none of its "
+                       "confirm strings is in the captured response body")
+    return True, (f"the frozen file marker {signature!r} and a confirm string appear "
+                  "verbatim in the captured response body")
+
+
+def _extract_ssti(finding: Dict[str, Any], entry: Any,
+                  claim: Dict[str, Any]) -> Tuple[bool, str]:
+    """SSTI: the probe's re-derived arithmetic result verbatim in the body (or time rule)."""
+    body = _response_body(entry)
+    if not body:
+        return False, "no response body captured in the evidence entry"
+    if claim.get("kind") == "time":
+        return _extract_time_claim(finding, entry, claim, body)
+    refusal = _require_url(claim.get("url", ""), entry)
+    if refusal:
+        return False, refusal
+    expr = claim.get("expr", "")
+    payload = _payload_of(finding)
+    if not payload:
+        return False, ("the finding carries no payload — the computed result cannot be tied "
+                       "to a probe")
+    if expr != payload:
+        return False, (f"claimed expression {expr!r} does not match the finding's payload "
+                       f"{payload!r}")
+    match = SSTI_PRODUCT_RE.search(expr)
+    if match is None:
+        return False, (f"claimed expression {expr!r} carries no numeric product — no result "
+                       "can be derived from it")
+    expected = str(int(match.group(1)) * int(match.group(2)))
+    if claim.get("result") != expected:
+        return False, (f"claimed result {claim.get('result')!r} is not "
+                       f"{match.group(1)}*{match.group(2)} = {expected!r}")
+    if not _number_in(body, expected):
+        return False, (f"the computed result {expected!r} does not appear in the captured "
+                       "response body")
+    return True, (f"the probe {expr!r} evaluates to {expected!r} and that result appears in "
+                  "the captured response body")
+
+
+def _extract_xxe(finding: Dict[str, Any], entry: Any,
+                 claim: Dict[str, Any]) -> Tuple[bool, str]:
+    """XXE: frozen file-marker pair in the body for an external-entity payload (§L.5)."""
+    body = _response_body(entry)
+    if not body:
+        return False, "no response body captured in the evidence entry"
+    refusal = _require_url(claim.get("url", ""), entry)
+    if refusal:
+        return False, refusal
+    payload = _payload_of(finding)
+    if "<!ENTITY" not in payload or "SYSTEM" not in payload:
+        return False, ("the finding's payload is not an XML document declaring an external "
+                       "entity (<!ENTITY … SYSTEM)")
+    table = _LFI_MARKERS.get(claim.get("file_id", ""))
+    if table is None:
+        return False, f"file id {claim.get('file_id')!r} is not in the frozen marker table"
+    signature, confirms = table
+    if claim.get("signature") != signature:
+        return False, (f"claimed marker {claim.get('signature')!r} is not the signature of "
+                       f"{claim.get('file_id')!r} ({signature!r})")
+    if signature not in body:
+        return False, (f"the claimed file marker {signature!r} does not appear verbatim in "
+                       "the captured response body")
+    if not any(confirm in body for confirm in confirms):
+        return False, (f"the {claim.get('file_id')!r} marker pair is incomplete: none of its "
+                       "confirm strings is in the captured response body")
+    return True, (f"the frozen file marker {signature!r} and a confirm string appear "
+                  "verbatim in the captured response body for an external-entity payload")
+
+
+def _extract_command_injection(finding: Dict[str, Any], entry: Any,
+                               claim: Dict[str, Any]) -> Tuple[bool, str]:
+    """CMDi: the frozen output marker verbatim in the body, or the time-based rule."""
+    body = _response_body(entry)
+    if not body:
+        return False, "no response body captured in the evidence entry"
+    if claim.get("kind") == "time":
+        return _extract_time_claim(finding, entry, claim, body)
+    refusal = _require_url(claim.get("url", ""), entry)
+    if refusal:
+        return False, refusal
+    marker = claim.get("marker", "")
+    if marker not in _CMDI_MARKERS:
+        return False, (f"claimed marker {marker!r} is not one of the frozen output markers "
+                       f"{list(_CMDI_MARKERS)}")
+    payload = _payload_of(finding)
+    if not payload:
+        return False, "the finding carries no payload — the marker cannot be tied to a probe"
+    if marker in payload:
+        return False, (f"the claimed marker {marker!r} is part of the payload itself — a "
+                       "reflection is not command output")
+    if marker not in body:
+        return False, (f"the claimed output marker {marker!r} does not appear verbatim in "
+                       "the captured response body")
+    return True, (f"the output marker {marker!r} appears verbatim in the captured response "
+                  "body and is not part of the payload")
+
+
+def _extract_time_claim(finding: Dict[str, Any], entry: Any, claim: Dict[str, Any],
+                        body: str) -> Tuple[bool, str]:
+    """Shared time-based admission rule (§L.5, operator ruling C6) — ``suspected`` only.
+
+    The measured delay is read from the finding's ``measured_delay_seconds`` /
+    ``delay_threshold_seconds`` fields (never parsed out of the evidence text)
+    and is **never re-measured** by the gate.
+    """
+    refusal = _require_url(claim.get("url", ""), entry)
+    if refusal:
+        return False, refusal
+    payload = claim.get("payload", "")
+    request_body = _request_body(entry)
+    if not payload or not request_body or payload not in request_body:
+        return False, ("the claimed payload does not appear in the recorded request body of "
+                       "the evidence entry")
+    measured = finding.get("measured_delay_seconds")
+    threshold = finding.get("delay_threshold_seconds")
+    if (isinstance(measured, bool) or isinstance(threshold, bool)
+            or not isinstance(measured, (int, float))
+            or not isinstance(threshold, (int, float))):
+        return False, ("a time-based claim needs numeric measured_delay_seconds and "
+                       "delay_threshold_seconds fields on the finding (fail closed)")
+    if float(threshold) <= 0:
+        return False, f"delay_threshold_seconds {threshold!r} is not a positive threshold"
+    if float(measured) < float(threshold):
+        return False, (f"the module's measured delay {float(measured):.2f}s is below its "
+                       f"threshold {float(threshold):.2f}s")
+    if payload in body:
+        return False, ("the payload is reflected verbatim in the captured response body — a "
+                       "reflection is not a time-based finding")
+    return True, (f"time-based claim: the payload is in the recorded request body and the "
+                  f"module measured {float(measured):.2f}s over its "
+                  f"{float(threshold):.2f}s threshold; the delay is not re-measured by the "
+                  "gate")
+
+
 _EXTRACTORS: Dict[str, Any] = {
     "sqli": _extract_sqli,
     "xss": _extract_xss,
@@ -924,6 +1218,10 @@ _EXTRACTORS: Dict[str, Any] = {
     "server_analysis": _extract_server_analysis,
     "vuln_lookup": _extract_vuln_lookup,
     "browser": _extract_browser,
+    "lfi": _extract_lfi,
+    "ssti": _extract_ssti,
+    "xxe": _extract_xxe,
+    "command_injection": _extract_command_injection,
     "generic": _extract_generic,
 }
 

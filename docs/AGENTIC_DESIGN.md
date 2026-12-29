@@ -2,12 +2,15 @@
 
 Status: **Phase 0 approved.** This file is the single source of truth. Later
 phases cite it (e.g. "per `docs/AGENTIC_DESIGN.md` §B") instead of re-deriving
-from the original brief. Scope of the current build: **Phases 0–6** (§I:
+from the original brief. Scope of the current build: **Phases 0–8** (§I:
 4a–4d implemented — Phase 4 complete; **§J: 5a–5c implemented and approved —
 Phase 5 complete** (§J.6 catalogs ship as `0.1-proposed` pending legal
-review); **§K (Phase 6, the Playwright browser tool) is approved: 6a
-implemented and approved; 6b implemented in the current batch, awaiting
-approval**).
+review); **§K: Phase 6 6a + 6b implemented, tagged `v2.1.3-agentic-phase6`**
+(the Phase 7 console is a separate repository, not part of this file);
+**§L: Phase 8 8a–8d implemented and approved — Phase 8 complete** (four new
+native modules `lfi` / `ssti` / `xxe` / `cmdi`, the three payload-file
+extensions, four new finding kinds and the four additive catalog mappings;
+`docs/AGENTIC.md` §13.15, `docs/CLEANROOM.md` Phase 8 coverage)).
 
 ## 0.1 Clean-room statement
 
@@ -1042,8 +1045,10 @@ reports): explicit `type` first (`open_port` → `open_port`; `service_version` 
 `api_security`; `llm\d\d` → `ai_risk`), else `"other"`.
 
 Reachability from the shipped modules (every kind below is produced today —
-a parametrized test asserts module → kind for each): `sql_injection` (`sqli`),
-`xss` (`xss`), `ssrf` (`ssrf`), `access_control` (`bac`),
+a parametrized test asserts module → kind for each; **Phase 8 raised the count
+from 16 to 20 mappable kinds**): `sql_injection` (`sqli`),
+`xss` (`xss`), `ssrf` (`ssrf`), `lfi` (`lfi`, 8a), `ssti` (`ssti`, 8a),
+`xxe` (`xxe`, 8b), `command_injection` (`cmdi`, 8b), `access_control` (`bac`),
 `authentication` (`auth`), `api_security` (`api`), `ai_risk` (`ai`),
 `missing_security_header` (`headers`), `weak_security_configuration` (`headers`
 weak CSP; `crypto` insecure cookie / URL parameter), `transport_security`
@@ -1244,9 +1249,18 @@ why (§J.2) and is always reported `no_finding`:
 
 | catalog | controls | controls with mapped finding kinds |
 |---|---|---|
-| `eu_ai_act` | `Art.9`, `Art.10`, `Art.11`, `Art.12`, `Art.14`, `Art.15`, `Art.17` | **Art.9** (`open_port`, `known_vulnerability`); **Art.15** (13 kinds — the exploitable flaws, hardening and disclosure kinds). Art.10/11/12/14/17 are not observable by a web scan |
-| `nist_ai_rmf` | `GV.6`, `MP.4`, `ME.2`, `ME.3`, `MG.1.3` | **GV.6** (`known_vulnerability`, `service_version`); **ME.2** (13 kinds); **ME.3** (`known_vulnerability`, `service_version`); **MG.1.3** (10 exploitable kinds). `MP.4` has no observable finding kind |
-| `iso_42001` | `6.1.2`, `6.1.4`, `8.3`, `8.4`, `9.1`, `9.2` | **8.3** (10 exploitable kinds); **8.4** (`information_disclosure`, `secret_exposure`); **9.1** (`known_vulnerability`, `service_version`). `6.1.2`/`6.1.4`/`9.2` have no observable finding kind |
+| `eu_ai_act` | `Art.9`, `Art.10`, `Art.11`, `Art.12`, `Art.14`, `Art.15`, `Art.17` | **Art.9** (`open_port`, `known_vulnerability`); **Art.15** (17 kinds — the exploitable flaws, hardening and disclosure kinds). Art.10/11/12/14/17 are not observable by a web scan |
+| `nist_ai_rmf` | `GV.6`, `MP.4`, `ME.2`, `ME.3`, `MG.1.3` | **GV.6** (`known_vulnerability`, `service_version`); **ME.2** (17 kinds); **ME.3** (`known_vulnerability`, `service_version`); **MG.1.3** (14 exploitable kinds). `MP.4` has no observable finding kind |
+| `iso_42001` | `6.1.2`, `6.1.4`, `8.3`, `8.4`, `9.1`, `9.2` | **8.3** (14 exploitable kinds); **8.4** (`information_disclosure`, `secret_exposure`); **9.1** (`known_vulnerability`, `service_version`). `6.1.2`/`6.1.4`/`9.2` have no observable finding kind |
+
+**Phase 8 (batch 8c) — additive extension, same version.** The four new
+injection kinds (`lfi`, `ssti`, `xxe`, `command_injection`) are added to the
+four "exploitable kinds" controls — EU AI Act **Art.15** (13 → 17), NIST
+**ME.2** (13 → 17) and **MG.1.3** (10 → 14), ISO **8.3** (10 → 14) — with the
+same rationale style as the existing `sql_injection` / `xss` / `ssrf` rows.
+No other control, no existing rationale text and no version changes: per
+operator ruling C4 an *additive extension of an unreviewed draft* keeps
+`version: "0.1-proposed"` (a correction after review bumps the version).
 
 `subdomain_discovery` is mapped by none of the three built-ins — it falls back
 to `control_id: None` with a "no direct obligation" rationale and appears in
@@ -1734,3 +1748,537 @@ request (the pre-flight); bundle downloads ride the guarded session.
   Phase 6 coverage). README.md is **not** modified by Phase 6 — the
   SPA-limitation lines (README.md:1116/1126) are a separate operator action
   after the tag.
+
+## L. Phase 8 — detection coverage expansion (implemented)
+
+Status: **approved; batches 8a–8d implemented** (approval of §L at 8a; 8a, 8b,
+8c and 8d approved in sequence; the Phase 8 working tree is uncommitted at the
+8d STOP — tagged `v2.1.3-agentic-phase8` after approval). Phase 8 is a
+native-detection release: four new `ScannerBase` modules close coverage gaps
+the scanner never had — local file inclusion (LFI), server-side template
+injection (SSTI), XML external entity injection (XXE, in-band file read only)
+and OS command injection (cmdi) — and three payload files that shipped unused
+since 2.1.0 (`data/bac.txt`, `data/auth.txt`, `data/paths.txt`) are wired up
+alongside the four new ones (`data/lfi.txt`, `data/ssti.txt`, `data/xxe.txt`,
+`data/cmdi.txt`). **No architecture change**: the Layer 2 wrapper, the
+deterministic gate, the compliance layer and every report schema are reused
+exactly as approved in §0–§K. `§J.3`'s reachability paragraph and `§J.6`'s
+shipped-mappings table are updated in batch 8c to reflect this section.
+
+**Operator rulings baked into this section (approval of §L):** C1 — four
+`MODULE_SPECS` entries in `agentic/tools/awptf_scan_tool.py`, `side_effect
+"state_changing"`, `PAYLOAD_MODULES` unchanged (§L.4); C2 — additive
+registration in `main.py` + four `config.yaml` lines (§L.4); C3 — the two
+vocabulary assertions that pin `FINDING_KINDS` are updated (17 → 21, +4
+reachability cases, §L.3); C4 — `0.1-proposed` catalogs take additive
+extensions without a version bump (§L.6); C5 — the four kinds go to EU
+Art. 15, NIST ME.2 **and** MG.1.3, ISO 8.3 (§L.6); C6 — the time-based gate
+admission rule, and the SQLi time-based gap stays open (§L.5).
+
+### L.0 Explicitly not in Phase 8
+
+* **No LLM in scanner modules** (§0.6). The new modules are deterministic:
+  payload injection plus signature / reflection / arithmetic / timing analysis
+  only. No model call, no model assertion anywhere under `modules/` — the
+  same rule as every native module since 2.0.0.
+* **No POST submissions.** The four new modules are **GET-only**: URL query
+  parameters (`scan_url_params`) and GET forms (`scan_forms` skips POST
+  forms). POST-form injection for LFI/SSTI/XXE/cmdi — which needs the
+  `post_form` flow and the state-changing approval path the SQLi/XSS modules
+  have — is deferred to a future phase. The policy rows for `post_form`
+  exist (`state_changing`, §L.4) so a planner step that asks for one is
+  refused by the approval gate and never executed.
+* **No OAST / out-of-band detection.** XXE is in-band file read only: no
+  callback listener, no external-entity probe to a third-party URL, no
+  parameter-entity or error-based exfiltration tricks.
+* **No DoS payloads.** No billion-laughs / quadratic blow-up, no memory or
+  CPU exhaustion payloads of any kind (which is also why SSTI's time-based
+  fallback is deferred — §L.1).
+* **No `PAYLOAD_MODULES` change** (§I.5). Agentic step payloads stay scoped to
+  `sqli` and `xss`; the four new tools use their built-in payloads from
+  `data/<module>.txt`, and the planner catalogue says so (§L.4).
+* **No SQLi time-based gate change** (§L.5 note): pre-existing Phase 4a
+  behaviour, out of scope here.
+* **No catalog version bump** (§L.6), no new finding kind beyond the four
+  (§L.3), no change to any existing native module's detection logic, no
+  `core/` or `reporter/` change, no report-schema change, no console change
+  (separate repository).
+* **Not in Phase 8**: stored XSS, GraphQL, WebSocket testing, retest mode,
+  integrations (webhooks, ticketing, CI/CD), custom rule engine, compliance
+  legal review.
+
+### L.1 Four new native modules
+
+`modules/lfi_scanner.py` (`LfiScanner`), `modules/ssti_scanner.py`
+(`SstiScanner`), `modules/xxe_scanner.py` (`XxeScanner`),
+`modules/cmdi_scanner.py` (`CmdiScanner`).
+
+**Implementation status (batch 8d — all four implemented and tested):** module
+unit tests `tests/test_lfi_scanner.py` (21), `tests/test_ssti_scanner.py` (17),
+`tests/test_xxe_scanner.py` (24), `tests/test_cmdi_scanner.py` (22, incl. six
+timing tests against a delayed loopback server); gate tests
+`agentic/tests/test_anti_hallucination_phase8.py` (25) and
+`..._phase8b.py` (19); wiring + loopback e2e
+`agentic/tests/test_phase8_wiring.py` (14), `..._phase8b_wiring.py` (12) and
+`agentic/tests/test_phase8_e2e.py` (6 — one real-HTTP detection per module plus
+a benign-endpoint negative control).
+
+**Common shape** (the `modules/sql_injection.py` template): a `ScannerBase`
+subclass with `self.name` / `self.owasp_id` / `self.description`; payloads
+from `self.custom_payloads` when `main.py` passes the resolved list
+(`resolve_payloads(w, "<module>")` → `-w` or `data/<module>.txt`, §L.4), else
+the module's own small built-in default probe list; `scan()` tests the query
+parameters of the target URL itself and returns `self.findings` — that is the
+entry point the agentic wrapper calls (``AwptfScanTool.run`` calls
+`module.scan()`; a step never carries payloads for these modules because
+`PAYLOAD_MODULES` is unchanged, §L.0), while `main.py`'s phase-3 job calls
+`scan_forms(forms)` and `scan_url_params(url_params)` directly;
+`scan_forms(forms)` tests **GET forms only** (a POST form is
+skipped) and `scan_url_params(url_params)` tests URL query parameters; every
+request uses `self.session` and honours `self._pause()`; every finding is
+wrapped in `attach_response_context(finding, resp, payload)`; each finding
+carries its own explicit `type` (e.g. `"Local File Inclusion"`) so the
+collector's fingerprint does not key on the title (`core/result_collector.py`
+keeps `type` when the module sets it) and its own `module` tag
+(`finding["module"] = self.name`, the same value `main.py` setdefaults) so the
+§0.6 gate routes it by module tag (`lfi` → the `lfi` class, `ssti` → `ssti`).
+
+**Common false-positive guards** (all four):
+
+* **baseline first** — one request with a harmless value; a marker already in
+  the baseline body is static page content, never a finding (the target is
+  skipped for that marker); a baseline that times out disables the time-based
+  check for that target (the SQLi rule);
+* **no error pages** — a response with status ≥ 400 never produces a finding,
+  and a body consisting only of a generic "not found" page never matches (a
+  marker pair is required, see below);
+* **no reflection** — the payload text itself can never satisfy a marker
+  check: the markers are file contents / arithmetic results / command output
+  that do not occur in the payloads, so an echoed payload is not a finding
+  (for SSTI the computed result is compared against the payload too);
+* **bounded** — payloads per target capped (`MAX_PAYLOADS = 25`), at most one
+  finding per (module, target, parameter) and per (module, target, injectable
+  form field).
+
+#### L.1.1 `lfi` — Local File Inclusion (`modules/lfi_scanner.py`)
+
+* **Payloads:** `data/lfi.txt` (119 lines: traversal to `/etc/passwd`,
+  Windows `win.ini`/`boot.ini`, `/proc/…`, absolute paths, `php://` filters,
+  `/dev/fd/…`), or the module's built-in seed list when no file is passed.
+* **Detection — frozen `FILE_MARKERS` table, multi-marker:** a finding needs
+  the **signature** and at least one **confirm** string in the response body:
+
+  | `file_id` | signature (required) | confirm (≥ 1) | severity |
+  |---|---|---|---|
+  | `passwd` | `root:x:0:0:` | `/bin/`, `/sbin/`, `:/home/`, `:/root:` | HIGH |
+  | `win_ini` | `[fonts]` | `[extensions]`, `[boot loader]` | HIGH |
+  | `environ` | `PATH=` | `HOME=`, `PWD=` | CRITICAL |
+  | `systemd` | `[Unit]` | `Description=`, `After=` | MEDIUM |
+
+  The highest-severity match wins; the payload never contains any marker, so
+  a reflected payload cannot satisfy the pair.
+* **Finding:** `type="Local File Inclusion"`,
+  `title="Local File Inclusion via '<param>'"`, `severity` from the table,
+  `cwe_id="CWE-22"`, `owasp_id="A01:2021"`, `parameter`, `payload`,
+  `evidence` = the claim line `lfi: <url> param <param> file <file_id> marker
+  <signature>` (verified by the gate, §L.5).
+
+#### L.1.2 `ssti` — Server-Side Template Injection (`modules/ssti_scanner.py`)
+
+* **Payloads:** `data/ssti.txt` (81 lines: `{{7*7}}`, `${7*7}`,
+  `<%= 7*7 %>`, `*{7*7}`, `@{7*7}`, `${{7*7}}`, …) or the module's seed list.
+* **Detection — arithmetic reflection with a cross-check.** Only payloads
+  that carry a numeric product `A*B` (regex `(\d+)\s*\*\s*(\d+)`) are
+  evaluated; other template probes in the list (e.g. `{{.}}`,
+  `{{#each …}}`) are skipped. For a payload with `A*B` the expected result is
+  `str(A*B)` (e.g. `49`) and the module builds a **cross-check** payload by
+  replacing the product with `A*(B-1)` (or `(A-1)*B` when `B<2`), whose
+  expected result is `str(...)` (e.g. `42`). A finding requires **both**
+  results in their respective responses — one reflected number is not SSTI;
+  an echoed payload (`{{7*7}}` verbatim) never matches a computed result.
+* **Finding:** `type="Server-Side Template Injection"`,
+  `title="Server-Side Template Injection via '<param>'"`, `severity="HIGH"`,
+  `cwe_id="CWE-1336"`, `owasp_id="A03:2021"`, `evidence` = the claim line
+  `ssti: <url> param <param> expr <expr> result <result>` (the primary probe;
+  the cross-check is enforced by the module and the gate re-derives `result`
+  from `expr`, §L.5).
+* **Time-based SSTI: deferred.** The only sleep-free "long computation"
+  template probes are CPU/memory loops, which are resource-exhaustion payloads
+  excluded by §L.0; the reflection/cross-check probe covers the arithmetic
+  engines `data/ssti.txt` targets. The gate's `ssti` claim parser accepts the
+  shared time-based shape (§L.5) so a future time-based SSTI payload set needs
+  no gate change; in Phase 8 the time-based path is exercised by `cmdi`.
+
+#### L.1.3 `xxe` — XML External Entity injection (`modules/xxe_scanner.py`)
+
+* **Payloads:** `data/xxe.txt` (34 lines: `<!DOCTYPE foo [<!ENTITY xxe SYSTEM
+  "file:///etc/passwd">]><root>&xxe;</root>` and the same document shape for
+  `/etc/shadow`, `/etc/hosts`, `/proc/*`, `.env`, `c:/windows/win.ini`,
+  `c:/boot.ini`, plus SVG and XInclude variants), or the module's seed list.
+* **Candidates (GET-only, targeting heuristic — batch 8b clarification):** a
+  URL query parameter / GET-form field is probed only when it is
+  XML-suggestive — the parameter name is one of `xml`, `data`, `request`,
+  `soap`, `input`, `body`; **or** the URL path contains `/xml`, `.xml`,
+  `/soap`, `/api/xml` or `/wsdl`; **or** the endpoint answers with an XML
+  `Content-Type` (`application/xml` / `text/xml`); **or** the form `enctype`
+  mentions XML. Caps: at most **5 candidate parameters per endpoint** and at
+  most **5 payloads per candidate** — XXE is not brute-forced at every URL
+  parameter. The XML payload is injected as the parameter value.
+* **Detection — frozen `FILE_MARKERS` pair (the LFI table: `passwd`,
+  `win_ini`, `environ`, `systemd`) plus an XML-ish response:** status < 400,
+  the signature **and** one confirm marker in the body, and the response
+  either has an XML content type or contains `<?xml` / an XML element — a
+  generic HTML error page is rejected (an HTML content type is only accepted
+  with the `<?xml` declaration). The payload text never contains a marker, so
+  an echoed document is not a finding.
+* **Finding:** `type="XML External Entity Injection"`,
+  `title="XML External Entity Injection via '<param>'"`, `severity` from the
+  marker table, `cwe_id="CWE-611"`, `owasp_id="A05:2021"`, `evidence` = the
+  claim line `xxe: <url> param <param> file <file_id> marker <signature>`.
+* **In-band only** (§L.0): no external callback entity, no
+  `SYSTEM "http://…"` probe, no parameter entities, no billion-laughs.
+* **Limitation (batch 8b clarification):** *Phase 8 XXE tests query-param XML
+  injection only. POST-body XXE, SVG-upload XXE, and OAST XXE are deferred to
+  a future phase that supports POST flows.* (`Content-Type: application/xml`
+  request bodies on GET are not sent either.)
+
+#### L.1.4 `cmdi` — OS command injection (`modules/cmdi_scanner.py`)
+
+* **Payloads:** `data/cmdi.txt` (100 lines: `;id`, `| id`, `|| id`, `& id`,
+  `$(…)`, backticks, `sleep`, `ping -c`, env-var probes), or the module's
+  seed list.
+* **Detection — output-based:** frozen `OUTPUT_MARKERS = ("uid=", "gid=",
+  "groups=")`; a finding needs `uid=<digits>(` **and** at least one of
+  `gid=<digits>(` / `groups=<digits>(` verbatim in the body (the pair plus the
+  numeric `id` format rejects a page that merely documents `uid=` or prints a
+  non-`id` pseudo-match), the marker never being part of the payload. The
+  claim's marker is `uid=` when `gid=` is present, else `groups=`.
+* **Detection — time-based:** payloads that carry a timing command (`sleep`,
+  `ping -c`) are routed to the SQLi-style measurement — baseline request with
+  a harmless value, then the payload, one repeat and one control that must
+  stay fast; the threshold is `TIME_THRESHOLD = 4.0` seconds over the
+  baseline, measured from the response `elapsed` values (never wall-clock, so
+  the rate-limit guard's wait is not counted), and a baseline that times out
+  disables the check. The finding carries `verification_status="suspected"`.
+* **Finding:** `type="Command Injection"`,
+  `title="Command Injection via '<param>'"` (or the time-based variant),
+  `severity="CRITICAL"`, `cwe_id="CWE-78"`, `owasp_id="A03:2021"`;
+  output claim `cmdi: <url> param <param> marker <uid=|gid=|groups=>`;
+  time claim `cmdi: <url> param <param> time <payload> delay <seconds>`.
+
+### L.2 Payload files wired up: `broken_access_control`, `broken_auth_scanner`, `info_disclosure`
+
+A small additive helper `utils/payload_loader.py::load_payload_lines(name,
+cap=200)` returns the non-comment, non-blank, de-duplicated lines of
+`data/<name>.txt` (missing file → `[]`; never raises). Each module reads its
+file once at construction and **appends** to its hardcoded list — never
+replaces, existing entries keep their order and the file entries are
+de-duplicated against them:
+
+* `modules/broken_access_control.py` — `data/bac.txt` → appended to
+  `ADMIN_PATHS` (dedupe by exact path).
+* `modules/broken_auth_scanner.py` — `data/auth.txt` → `user:pass` pairs
+  (split on the first `:`; a line without `:` is skipped; an empty password
+  is kept as `""`) appended to `DEFAULT_CREDENTIALS`, dedupe on the pair. The
+  module attempts at most `MAX_CREDENTIAL_TESTS = 20` merged pairs instead of
+  the hard slice `[:8]` (which would otherwise never reach the file entries);
+  the stop-on-first-success and invalid-user comparison are unchanged.
+* `modules/info_disclosure.py` — `data/paths.txt` → appended to
+  `SENSITIVE_PATHS` as `(path, "Path from data/paths.txt", "MEDIUM")`, dedupe
+  by path; the existing baseline fingerprint and content validators still
+  decide whether a 200 is a real exposure.
+
+The files stay operator-extensible (add entries without touching code); `-w`
+is unchanged and still applies to `sqli`, `xss`, `ssrf` only (§I.5).
+
+**Batch 8c implementation notes — the existing false-positive guards apply to
+the data-loaded entries too (two rows collide with deliberate carve-outs and
+are skipped):**
+
+* `data/paths.txt` lists `/robots.txt` and `/sitemap.xml`. The module
+  deliberately never treats them as "sensitive files" (robots.txt is public
+  and examined by `_check_robots`), so `info_disclosure.EXTRA_PATH_EXCLUSIONS`
+  skips those two rows — the extension cannot reintroduce a finding the
+  hardcoded list rejects by design.
+* `data/bac.txt` lists query-only rows (`?id=1`, `?user_id=1`, …). They are
+  parameter-tamper probes, not forced-browsing paths: appended verbatim they
+  requested the site root (`/?id=1`) and turned the home page into a
+  "Restricted Path Accessible" finding, so `admin_paths()` skips rows starting
+  with `?` (6 path rows are appended: `/admin/users`, `/admin/config`,
+  `/admin/settings`, `/admin/panel`, `/manage`, `/control`).
+* `data/auth.txt`'s non-`user:pass` rows (JWT samples, `null`, `true`, …) are
+  skipped by the `":" in line` rule; `admin:` keeps the empty password.
+* **Probe counts change by design (operator ruling at 8c).** A scan that
+  selects these modules issues more requests — `info_disclosure` +18
+  (20 appended rows − 2 carve-outs), `broken_access_control` +6,
+  `broken_auth_scanner` up to 12 more login attempts — so the report's
+  `connection_health` request/success counts move with them. `info` is
+  therefore **no longer part of the byte-identical argv** (§L.7): the guards and
+  the 8d check use `--modules headers,crypto`, the modules Phase 8 does not
+  touch.
+
+### L.3 Finding kinds (compliance vocabulary)
+
+* `compliance/finding_kinds.py` — `FINDING_KINDS` gains **`lfi`, `ssti`,
+  `xxe`, `command_injection`** (the injection group, after `ssrf`):
+  **21 kinds, 20 mappable** (`other` stays the fail-closed, never-mappable
+  fallback; `MAPPABLE_KINDS` is derived and unchanged as code).
+* `_MODULE_KINDS`: `lfi → lfi`, `ssti → ssti`, `xxe → xxe`,
+  `cmdi → command_injection` (module tag `cmdi`, kind `command_injection`).
+* `_TYPE_KINDS` (keys lower-case, because `finding_kind()` lower-cases the
+  finding's `type`): `"local file inclusion" → lfi`,
+  `"server-side template injection" → ssti`,
+  `"xml external entity injection" → xxe`,
+  `"command injection" → command_injection`; the same four phrases are added
+  to `_TITLE_KEYWORDS` for module-less findings.
+* `§J.3`'s reachability paragraph (L1045-1054) and `§J.6`'s shipped-mappings
+  table are updated in batch 8c: 20 mappable kinds; Art.15 13 → 17 kinds,
+  ME.2 13 → 17, MG.1.3 10 → 14, ISO 8.3 10 → 14.
+* Two vocabulary assertions change by design (operator ruling C3):
+  `compliance/tests/test_finding_kinds.py::test_vocabulary_is_closed_and_unique`
+  (`len(FINDING_KINDS) == 17` → `21`) and four new `REACHABLE_CASES`
+  entries for
+  `test_every_mappable_kind_is_reached_by_a_shipped_module`. One further
+  count pin falls with the same ruling in batch 8c:
+  `compliance/tests/test_builtin_catalogs.py` asserted
+  `len(Art.15.finding_types) == 13` — the C5 additive catalog extension makes
+  it 17. No other existing test is edited.
+
+### L.4 Agentic wiring
+
+**`agentic/classify_action.py`** — eight new `_POLICY` entries:
+
+| (tool, action_kind) | classification |
+|---|---|
+| (`lfi`, `get_inject`), (`ssti`, `get_inject`), (`xxe`, `get_inject`), (`cmdi`, `get_inject`) | `read_only` |
+| (`lfi`, `post_form`), (`ssti`, `post_form`), (`xxe`, `post_form`), (`cmdi`, `post_form`) | `state_changing` |
+
+Unknown pairs and admin paths stay `deny` (§B).
+
+**`agentic/plan.py`** — `TOOL_ACTION_KINDS["lfi"] = ("get_inject",
+"post_form")` and the same tuple for `ssti`, `xxe`, `cmdi`; one
+`_TOOL_DESCRIPTIONS` line each, stating the payload rule: *"uses built-in
+payloads from `data/<module>.txt`; custom payloads not supported in this
+release"* (so the planner plans `get_inject` steps without `payloads`;
+`PAYLOAD_MODULES` is **not** extended, §L.0). The classify_action ↔
+TOOL_ACTION_KINDS drift test stays green.
+
+**`agentic/tools/awptf_scan_tool.py`** (operator ruling C1 — the only change
+in this file) — four additive `MODULE_SPECS` entries: `lfi → LfiScanner`,
+`ssti → SstiScanner`, `xxe → XxeScanner`, `cmdi → CmdiScanner`, each with
+`"side_effect": "state_changing"` (conservative declared worst case, the same
+reasoning as the `ai` / `sqli` entries: `post_form` is state-changing;
+per-action `classify_action` remains authoritative and classifies
+`get_inject` as `read_only`). Nothing else in the wrapper changes — `run()`,
+`_instantiate()`, evidence recording and the coverage row are reused, plus
+(batch 8b, the operator-approved optional systematic module-tag fix)
+`finding.setdefault("module", self.name)` in the provenance loop, so every
+agentic finding is routed by module tag in the §0.6 gate. Tests
+pin: `AwptfScanTool` instantiates the four classes from `MODULE_SPECS`;
+`validate_inputs` accepts `get_inject` without `payloads`; `post_form`
+classifies `state_changing` (so a non-interactive run records
+`needs_approval` and the module's GET-only code is never reached).
+
+**`main.py` + `config.yaml`** (operator ruling C2 — additive registration;
+`core/` and `reporter/` are not touched):
+
+* `ALL_MODULES` gains `lfi`, `ssti`, `xxe`, `cmdi`; `MODULE_LABELS` gains one
+  label each (OWASP ids as in §L.1);
+* `needs_crawl` includes `lfi`, `ssti` and `xxe` (they need the crawler's
+  `url_params` and GET `forms`) — **not** `cmdi` (batch 8b ruling: `cmdi` is
+  tested on the target URL's own query parameters);
+* phase-3 jobs `_lfi` / `_ssti` / `_xxe` instantiate the module with
+  `custom_payloads=resolve_payloads(w, "<module>")`, call
+  `scan_forms(forms)` and `scan_url_params(url_params)`, and return
+  `sc.findings`; `_cmdi` calls `sc.scan()` first (the target URL's own query
+  parameters — it runs without the crawler), then `scan_forms(forms)` /
+  `scan_url_params(url_params)` for the crawler output when another selected
+  module crawled (the module's per-(url, param) `_emitted` set prevents a
+  double test);
+* `config.yaml`'s `modules:` block gains four `true` lines (same meaning as
+  the existing ones: `false` = left out of `--modules all`).
+
+### L.5 Gate extractors (classes `lfi`, `ssti`, `xxe`, `command_injection`)
+
+`agentic/anti_hallucination.py` — four new finding classes following the §I.1
+claim pattern: `EXTRACTORS` gains the four names; `_MODULE_CLASSES` maps
+`lfi → lfi`, `ssti → ssti`, `xxe → xxe`, `cmdi → command_injection`;
+`_CLAIM_CLASSES`, `_CLAIM_PARSERS` and `_EXTRACTORS` gain one entry each. A
+claim that does not parse falls back to the `generic` verbatim-in-body rule
+(the §I.1 (4a) implementation note); a parsed claim that fails verification
+is final. Deterministic only — the AST import test stays green (no LLM
+import), a mocked "confirmed" verdict still cannot admit an unsupported
+finding, and hints stay `suspected` / `unverified`.
+
+| class | claim (fixed parse of the finding's `evidence`) | verified against |
+|---|---|---|
+| `lfi` | `lfi: <url> param <param> file <file_id> marker <signature>` | entry `request.url` = `<url>`; `<file_id>` in the frozen `FILE_MARKERS` table; `<signature>` equals that entry's signature; the signature **and** one of its confirm strings verbatim in the captured body (a payload reflection cannot satisfy a pair — the payloads contain no marker) |
+| `ssti` | `ssti: <url> param <param> expr <expr> result <result>` | `<url>` matches; `<expr>` equals the finding's payload and carries a numeric product `A*B`; `<result>` equals `str(A*B)` and appears verbatim in the captured body (`result` differs from the payload, so a reflection never matches) |
+| `xxe` | `xxe: <url> param <param> file <file_id> marker <signature>` | as `lfi` (url, frozen file table, marker pair in the body), **and** the finding's payload is an XML document carrying an external entity declaration (`<!ENTITY` … `SYSTEM`) |
+| `command_injection` | `cmdi: <url> param <param> marker <uid=\|gid=\|groups=>` | `<url>` matches; `<marker>` is one of the frozen `OUTPUT_MARKERS`; the marker verbatim in the captured body; the payload is non-empty and does not contain the marker |
+| `ssti` time, `command_injection` time | `ssti: <url> param <param> time <payload> delay <seconds>` · `cmdi: <url> param <param> time <payload> delay <seconds>` | the time-based rule below |
+
+**Time-based finding schema (clarification added at §L approval).** A
+time-based finding carries two numeric fields, and the gate reads them
+**directly** — the delay is never parsed out of the evidence text:
+
+| field | type | meaning |
+|---|---|---|
+| `measured_delay_seconds` | float | the module's measured response delta (baseline-subtracted, from the response `elapsed` values) |
+| `delay_threshold_seconds` | float | the module's frozen threshold (`TIME_THRESHOLD = 4.0`) |
+
+Both must be present and numeric (a `bool` is not a number). Missing or
+non-numeric fields → the time-based admission is refused and the finding is
+dropped (fail closed). The evidence text of a time-based claim still names the
+URL and the payload (`… time <payload> delay <seconds>`) for the human reader,
+but its numeric token is not consulted by the gate.
+
+**Time-based admission (new in Phase 8 — operator ruling C6).** A time-based
+claim (`cmdi` / `ssti` `time <payload> …`) is admitted at `suspected` when
+**all three** hold:
+
+1. the evidence entry's recorded `request.body_excerpt` contains the claimed
+   payload (the wrapper records the finding's `payload_sent` as the request
+   body — so *this* payload was really sent in *this* capture);
+2. the finding's `measured_delay_seconds` and `delay_threshold_seconds` are
+   floats (not bools), `delay_threshold_seconds > 0` and
+   `measured_delay_seconds >= delay_threshold_seconds`;
+3. the captured response body does **not** contain the payload verbatim
+   (no reflection).
+
+`suspected` only, never `confirmed`; the delay itself is **never re-measured**
+— the gate reason states that the delay was measured by the module, not
+re-measured by the gate. Native time-based SQLi is `suspected` for the same
+reason.
+
+**Known gap, deliberately not closed here.** Time-based SQLi findings are
+currently *dropped* by the gate (Phase 4a: the `sqli` extractor is the FPF
+DB-error-signature check, and a time-only finding has no error signature;
+the native verification pipeline rates them `suspected`). Phase 8 introduces
+the time-based admission path for `cmdi`/`ssti` only — the `sqli` extractor is
+**not** changed. A follow-up (Phase 8.x or 9) could unify time-based admission
+across modules. In Phase 8 the path is exercised by `cmdi` (SSTI's time-based
+payload set is deferred, §L.1.2) and the `ssti` time parser exists so a future
+payload set needs no gate change.
+
+### L.6 Compliance catalog additions (`0.1-proposed`, additive)
+
+The four new kinds (`lfi`, `ssti`, `xxe`, `command_injection`) are added to
+every control that already lists the injection / exploitable kinds — same
+rationale family, same phase-in wording for the EU catalog
+(2026-08-02 Annex III / 2027-08-02 Annex I), operator ruling C5:
+
+| catalog | control | kinds before → after |
+|---|---|---|
+| `compliance/catalogs/eu_ai_act.yaml` | `Art.15` | 13 → 17 |
+| `compliance/catalogs/nist_ai_rmf.yaml` | `ME.2` | 13 → 17 |
+| `compliance/catalogs/nist_ai_rmf.yaml` | `MG.1.3` | 10 → 14 |
+| `compliance/catalogs/iso_42001.yaml` | `8.3` | 10 → 14 |
+
+No other control changes; every existing kind keeps its mapping; `other` stays
+unmapped; the new kinds are mappable in all three frameworks, so a finding of
+one of those kinds never lands in `findings_without_control`.
+
+**Version stays `0.1-proposed` (operator ruling C4; the §J.6 rule read
+precisely).** §J.6's *"a corrected mapping bumps the catalog version; catalogs
+are never silently changed in place"* is about **corrections to an existing
+mapping after legal review**. **`0.1-proposed` catalogs may receive additive
+extensions (new finding kinds) without a version bump, since they are
+unreviewed drafts. Corrections to existing mappings (after legal review)
+require a version bump.** Phase 8's change is an additive extension, not a
+review: the catalogs stay `0.1-proposed`, keep their disclaimers, and this is
+not legal advice.
+
+### L.7 Invariants
+
+* **No LLM in `modules/`** — deterministic payload / signature / reflection /
+  arithmetic / timing analysis only (§L.0).
+* **False-positive guards are real** — baseline-first, status ≥ 400 and
+  "not found"-only rejection, reflection rejection, multi-marker requirement
+  (LFI/XXE/CMDi), arithmetic cross-check (SSTI), time-based repeat + control
+  (CMDi); every guard has a negative fixture test.
+* **GET-only** — no POST submission from the new modules; the `post_form`
+  policy rows are `state_changing` and are never executed in Phase 8.
+* **Deterministic gate** — claim lines parsed and verified against the stored
+  evidence entry (url / body / `request.body_excerpt`); hints are `suspected`
+  or `unverified` only; the AST import test stays green; a mocked "confirmed"
+  verdict cannot admit an unsupported finding.
+* **Frozen surface** — `core/verification.py`, `core/result_collector.py`,
+  `core/scanner_engine.py` and `reporter/` unchanged; no report-schema change;
+  `PAYLOAD_MODULES` unchanged; no console change (separate repository).
+* **Byte-identical with `--agentic off --compliance off`** vs tag
+  `v2.1.3-agentic-phase6` (`9301b17`) via a real
+  `git worktree add --detach <tmp>/baseline v2.1.3-agentic-phase6`: same fixed
+  argv (`--modules headers,crypto --threads 1 --delay 0 --json --sarif
+  --markdown`), timing fields only normalised, differing fields enumerated
+  first → **0 non-timing diffs** for JSON, SARIF, HTML and Markdown.
+  (`--modules all` now includes the four new modules — the intended Phase 8
+  change; the fixed-argv check does not run them. **Operator ruling at 8c:**
+  `info` is no longer part of the byte-identical argv — §L.2 makes
+  `info_disclosure` probe the extra `data/paths.txt` entries, which changes the
+  report's `connection_health` request counts (34 → 52 on the guard fixture) by
+  design. `headers` and `crypto` are the modules Phase 8 does not touch; the
+  two historical Phase 4b/5b/6b guards were re-baselined to the same
+  `headers,crypto` argv.)
+* **Existing tests**: the pre-Phase-8 suite passes, except the pins that change
+  by design: the two §L.3 vocabulary assertions
+  (`len(FINDING_KINDS)` 17 → 21, +4 reachability cases), the Art.15 count pin in
+  `compliance/tests/test_builtin_catalogs.py` (13 → 17, C5), the pinned
+  `EXTRACTORS` set in `agentic/tests/test_anti_hallucination.py`
+  (+ `lfi`, `ssti`, `xxe`, `command_injection`), and the two historical
+  byte-identical guards' argv (`headers,info,crypto` → `headers,crypto`, the 8c
+  ruling above).
+* **Clean-room (§0.1)**: payload strings are universal syntax already shipped
+  in `data/` or written for this project (`../etc/passwd`, `{{7*7}}`,
+  `<!ENTITY … SYSTEM "file:///…">`, `;id`); no vendor payload list, wordlist
+  or tool output corpus is copied; module code, marker tables and the gate
+  tables are original.
+
+### L.8 Implementation batches (each stops for approval — all four done)
+
+* **8a — done (approved).** `modules/lfi_scanner.py`,
+  `modules/ssti_scanner.py`; gate extractors `lfi` and `ssti` (claim parsers,
+  the §L.5 time-based rule for `ssti`, the `measured_delay_seconds` /
+  `delay_threshold_seconds` schema); `classify_action` + `TOOL_ACTION_KINDS` +
+  `MODULE_SPECS` rows; `main.py` registration + `config.yaml` lines for
+  `lfi`/`ssti`; tests (`tests/test_lfi_scanner.py`,
+  `tests/test_ssti_scanner.py`, `agentic/tests/test_anti_hallucination_phase8.py`,
+  `agentic/tests/test_phase8_wiring.py`). The modules tag their findings
+  `module = self.name` (the gate routes by module tag).
+* **8b — done (approved).** `modules/xxe_scanner.py` (query-parameter XML only,
+  XML-suggestive targeting heuristic with the 5-candidate / 5-payload caps,
+  limitation documented in §L.1.3), `modules/cmdi_scanner.py` (id-output
+  markers + the SQLi-style timing pattern producing the two float delay
+  fields); gate extractors `xxe` and `command_injection` (incl. the shared
+  time-based rule; `_CMDI_MARKERS` imported from the module); the same wiring
+  for `xxe`/`cmdi` (`xxe` in `needs_crawl`, `cmdi` not — its job scans the
+  target URL's own query parameters); the wrapper's
+  `finding.setdefault("module", self.name)`; tests
+  (`tests/test_xxe_scanner.py`, `tests/test_cmdi_scanner.py`,
+  `agentic/tests/test_anti_hallucination_phase8b.py`,
+  `agentic/tests/test_phase8b_wiring.py`).
+* **8c — done (approved; 8c ruling on the byte-identical argv).**
+  `utils/payload_loader.py::load_payload_lines`; the three append-only
+  extensions (`broken_access_control` ← `data/bac.txt` with the `?`-row skip,
+  `broken_auth_scanner` ← `data/auth.txt` with `MAX_CREDENTIAL_TESTS = 20`,
+  `info_disclosure` ← `data/paths.txt` with the robots/sitemap carve-out);
+  `compliance/finding_kinds.py` (21 kinds / 20 mappable, module/type/title
+  tables); the four catalog additions (Art.15 17, ME.2 17, MG.1.3 14, ISO 8.3
+  14, version unchanged); the C3 vocabulary pins + the Art.15 count pin; `§J.3`
+  and `§J.6` text; tests (`tests/test_payload_extensions.py`,
+  `compliance/tests/test_phase8_compliance.py`). Ruling: because `info` now
+  probes more paths, the historical byte-identical guards and the 8d check use
+  `--modules headers,crypto` (§L.2, §L.7).
+* **8d — done (this batch; awaiting approval before the tag).** Loopback e2e
+  per module in `agentic/tests/test_phase8_e2e.py` (real HTTP server; LFI,
+  SSTI, XXE, CMDi output and CMDi timing — the latter against a server that
+  answers 0.4 s late with `TIME_THRESHOLD` at 0.3 — each finding admitted by
+  the §0.6 gate at `suspected` with its evidence_ref; plus a benign-endpoint
+  negative control); the byte-identical check
+  `tests/test_phase8_byte_identical.py` against a real
+  `git worktree add --detach <tmp>/baseline v2.1.3-agentic-phase6`
+  (`9301b17`) with the fixed argv `--modules headers,crypto --threads 1
+  --delay 0 --json --sarif --markdown`; docs — `docs/AGENTIC.md` §13.15,
+  `docs/CLEANROOM.md` Phase 8 coverage, this file (§L status, §L.1 status,
+  §L.8), `README.md` (module table rows `lfi` / `ssti` / `xxe` / `cmdi`, the
+  two payload-file lines in the file tree and Known Limitations).

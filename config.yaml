@@ -22,6 +22,11 @@ modules:             # false = left out of `--modules all`
   api:     true
   # OWASP AI / LLM Top 10 (2025)
   ai:      true
+  # Phase 8: injection modules (GET-only; Phase 8, docs/AGENTIC_DESIGN.md §L)
+  lfi:     true      # A01:2021 — Local File Inclusion
+  ssti:    true      # A03:2021 — Server-Side Template Injection
+  xxe:     true      # A05:2021 — XML External Entity Injection (query-param XML only)
+  cmdi:    true      # A03:2021 — OS Command Injection
 
 false_positive:
   enabled: true

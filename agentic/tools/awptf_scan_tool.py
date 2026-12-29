@@ -45,6 +45,10 @@ from modules.broken_auth_scanner import BrokenAuthScanner
 from modules.ssrf_scanner import SSRFScanner
 from modules.api_scanner import APIScanner
 from modules.ai_scanner import AIScanner
+from modules.lfi_scanner import LfiScanner
+from modules.ssti_scanner import SstiScanner
+from modules.xxe_scanner import XxeScanner
+from modules.cmdi_scanner import CmdiScanner
 
 # module name -> {class, declared worst-case side_effect}. The declared
 # side_effect is the whole module's worst case; per-action policy is
@@ -66,6 +70,14 @@ MODULE_SPECS: Dict[str, Dict[str, Any]] = {
     "ssrf":    {"cls": SSRFScanner,                  "side_effect": "state_changing"},
     "api":     {"cls": APIScanner,                   "side_effect": "state_changing"},
     "ai":      {"cls": AIScanner,                    "side_effect": "state_changing"},
+    # Phase 8 (§L.4): GET-only injection modules. The declared worst case is
+    # state_changing because post_form is state-changing; the per-action policy
+    # is agentic.classify_action, which classifies get_inject as read_only.
+    "lfi":     {"cls": LfiScanner,                   "side_effect": "state_changing"},
+    "ssti":    {"cls": SstiScanner,                  "side_effect": "state_changing"},
+    # Phase 8 (§L.4), batch 8b: GET-only xxe (query-parameter XML) and cmdi.
+    "xxe":     {"cls": XxeScanner,                   "side_effect": "state_changing"},
+    "cmdi":    {"cls": CmdiScanner,                  "side_effect": "state_changing"},
 }
 
 
@@ -414,6 +426,7 @@ class AwptfScanTool:
         evidence_ids: List[str] = []
         for finding in findings:
             # Tag provenance; do NOT touch verification_status here.
+            finding.setdefault("module", self.name)
             finding["source"] = "agentic"
             finding["agentic_run_id"] = ctx.run_id
             finding["agentic_step"] = ctx.step

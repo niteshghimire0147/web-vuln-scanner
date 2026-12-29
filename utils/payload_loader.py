@@ -77,3 +77,41 @@ def resolve_payloads(
             return _read_file(default_path)
 
     return []
+
+
+def load_payload_lines(name: str, cap: int = 200, data_dir: Path = DATA_DIR) -> List[str]:
+    """Return the non-comment, non-blank, de-duplicated lines of ``data/<name>.txt``.
+
+    Additive helper for the modules that *extend* a hardcoded list from a data
+    file (docs/AGENTIC_DESIGN.md §L.2): ``broken_access_control`` (``bac``),
+    ``broken_auth_scanner`` (``auth``) and ``info_disclosure`` (``paths``).
+
+    Args:
+        name:     File stem inside ``data/`` (``"bac"``; a trailing ``".txt"``
+                  is accepted as well).
+        cap:      Maximum number of entries returned (default 200).
+        data_dir: Override for the data directory (used in tests).
+
+    Returns:
+        The entries in file order, at most *cap* of them. A missing or
+        unreadable file returns ``[]``; this function never raises.
+    """
+    try:
+        filename = str(name) if str(name).endswith(".txt") else f"{name}.txt"
+        path = Path(data_dir) / filename
+        lines = _read_file(path)
+        limit = max(0, int(cap))
+    except (OSError, TypeError, ValueError):
+        return []
+    if limit <= 0:
+        return []
+    entries: List[str] = []
+    seen: set[str] = set()
+    for line in lines:
+        if line in seen:
+            continue
+        seen.add(line)
+        entries.append(line)
+        if len(entries) >= limit:
+            break
+    return entries

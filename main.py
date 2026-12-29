@@ -31,6 +31,10 @@ from modules.crawler                import WebCrawler
 from modules.header_auditor         import HeaderAuditor
 from modules.sql_injection          import SQLiScanner
 from modules.xss_scanner            import XSSScanner
+from modules.lfi_scanner            import LfiScanner
+from modules.ssti_scanner           import SstiScanner
+from modules.xxe_scanner            import XxeScanner
+from modules.cmdi_scanner           import CmdiScanner
 from modules.info_disclosure        import InfoDisclosureScanner
 from modules.false_positive_filter  import FalsePositiveFilter
 from modules.broken_access_control  import BrokenAccessControlScanner
@@ -131,6 +135,10 @@ ALL_MODULES = [
     "ssrf",
     "api",
     "ai",
+    "lfi",
+    "ssti",
+    "xxe",
+    "cmdi",
 ]
 
 MODULE_LABELS = {
@@ -144,6 +152,10 @@ MODULE_LABELS = {
     "ssrf":    "SSRF (A10:2021)",
     "api":     "API Security Top 10 (2023)",
     "ai":      "AI / LLM Top 10 (2025)",
+    "lfi":     "Local File Inclusion (A01:2021)",
+    "ssti":    "Server-Side Template Injection (A03:2021)",
+    "xxe":     "XML External Entity Injection (A05:2021)",
+    "cmdi":    "Command Injection (A03:2021)",
 }
 
 def _tag(findings: list, module: str) -> list:
@@ -348,6 +360,10 @@ def run_scan(args: argparse.Namespace, collect: bool = False):
     _sqli_payloads = resolve_payloads(w, "sqli")
     _xss_payloads  = resolve_payloads(w, "xss")
     _ssrf_payloads = resolve_payloads(w, "ssrf")
+    _lfi_payloads  = resolve_payloads(w, "lfi")
+    _ssti_payloads = resolve_payloads(w, "ssti")
+    _xxe_payloads  = resolve_payloads(w, "xxe")
+    _cmdi_payloads = resolve_payloads(w, "cmdi")
 
     module_errors: dict = {}
     module_stats:  dict = {}
@@ -392,7 +408,8 @@ def run_scan(args: argparse.Namespace, collect: bool = False):
     # ── Phase 2: crawler (feeds SQLi, XSS, BAC, SSRF; crypto reuses its URLs) ──
     forms      = []
     url_params = []
-    needs_crawl = any(m in args.modules for m in ("sqli", "xss", "bac", "ssrf"))
+    needs_crawl = any(m in args.modules
+                      for m in ("sqli", "xss", "bac", "ssrf", "lfi", "ssti", "xxe"))
     if needs_crawl:
         print(f"{C_CYAN}[2/3] Crawler...{C_RESET}", file=sys.stderr)
         crawler = WebCrawler(
@@ -428,6 +445,31 @@ def run_scan(args: argparse.Namespace, collect: bool = False):
         sc.scan_url_params(url_params)
         return sc.findings
 
+    def _lfi(s):
+        sc = LfiScanner(**opts(s), custom_payloads=_lfi_payloads)
+        sc.scan_forms(forms)
+        sc.scan_url_params(url_params)
+        return sc.findings
+
+    def _ssti(s):
+        sc = SstiScanner(**opts(s), custom_payloads=_ssti_payloads)
+        sc.scan_forms(forms)
+        sc.scan_url_params(url_params)
+        return sc.findings
+
+    def _xxe(s):
+        sc = XxeScanner(**opts(s), custom_payloads=_xxe_payloads)
+        sc.scan_forms(forms)
+        sc.scan_url_params(url_params)
+        return sc.findings
+
+    def _cmdi(s):
+        sc = CmdiScanner(**opts(s), custom_payloads=_cmdi_payloads)
+        sc.scan()                       # the target URL's own query parameters (§L.4)
+        sc.scan_forms(forms)            # crawler output, when another module crawled
+        sc.scan_url_params(url_params)
+        return sc.findings
+
     def _params(cls, **extra):
         def job(s):
             sc = cls(**opts(s), **extra)
@@ -440,6 +482,14 @@ def run_scan(args: argparse.Namespace, collect: bool = False):
         phase3["sqli"] = _sqli
     if "xss" in args.modules:
         phase3["xss"] = _xss
+    if "lfi" in args.modules:
+        phase3["lfi"] = _lfi
+    if "ssti" in args.modules:
+        phase3["ssti"] = _ssti
+    if "xxe" in args.modules:
+        phase3["xxe"] = _xxe
+    if "cmdi" in args.modules:
+        phase3["cmdi"] = _cmdi
     if url_params:
         if "bac" in args.modules:
             phase3["bac:params"] = _params(BrokenAccessControlScanner)

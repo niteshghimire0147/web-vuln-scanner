@@ -15,12 +15,13 @@ import json
 import math
 import re
 import time
-from typing import List, Optional
+from typing import List, Optional, Tuple
 from urllib.parse import urljoin, urlparse
 
 import requests
 from bs4 import BeautifulSoup
 from .scanner_base import ScannerBase, fill_form
+from utils.payload_loader import load_payload_lines
 
 
 class BrokenAuthScanner(ScannerBase):
@@ -62,6 +63,36 @@ class BrokenAuthScanner(ScannerBase):
         ("manager",       "manager"),
         ("support",       "support"),
     ]
+
+    # ── Extra credentials from data/auth.txt (Phase 8, §L.2) ──────────────
+    # Append-only extension: DEFAULT_CREDENTIALS stays authoritative; the
+    # ``user:pass`` rows of the data file are appended after it (de-duplicated)
+    # and the number of attempts per login URL is bounded.
+    EXTRA_CREDENTIALS_FILE = "auth"
+    MAX_EXTRA_CREDENTIALS = 50
+    MAX_CREDENTIAL_TESTS = 20            # merged pairs tried per login URL
+
+    @classmethod
+    def default_credentials(cls) -> List[Tuple[str, str]]:
+        """``DEFAULT_CREDENTIALS`` plus the ``user:pass`` rows of data/auth.txt (§L.2).
+
+        A row without ``:`` is skipped; the pair is split on the first ``:`` so an
+        empty password stays ``""``; duplicate pairs are dropped. A missing or
+        empty data file leaves the hardcoded list unchanged.
+        """
+        credentials: List[Tuple[str, str]] = list(cls.DEFAULT_CREDENTIALS)
+        seen = set(credentials)
+        for line in load_payload_lines(cls.EXTRA_CREDENTIALS_FILE,
+                                       cap=cls.MAX_EXTRA_CREDENTIALS):
+            if ":" not in line:
+                continue
+            username, _, password = line.partition(":")
+            pair = (username.strip(), password.strip())
+            if not pair[0] or pair in seen:
+                continue
+            seen.add(pair)
+            credentials.append(pair)
+        return credentials
 
     # ── JWT Vulnerability Signatures ──────────────────────────────────────
     JWT_PATTERN = re.compile(
@@ -163,7 +194,7 @@ class BrokenAuthScanner(ScannerBase):
         if self.LOGGED_IN.search(failed.text):
             return      # even a failed login shows "log out": success is not observable
 
-        for username, password in self.DEFAULT_CREDENTIALS[:8]:
+        for username, password in self.default_credentials()[: self.MAX_CREDENTIAL_TESTS]:
             try:
                 resp = self._login_attempt(login_url, username, password)
                 time.sleep(self.delay)

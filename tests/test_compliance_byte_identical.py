@@ -2,7 +2,10 @@
 
 A detached worktree of tag ``v2.1.3-agentic-phase4`` is created with a real
 ``git worktree add --detach``; both trees scan the same fixed loopback URL with
-the same argv and the four reports are compared.
+the same argv and the four reports are compared. Since Phase 8c the fixed argv
+is ``--modules headers,crypto``: ``info_disclosure`` now also probes the
+``data/paths.txt`` entries (docs §L.2), so its request counts change by design
+and ``info`` is no longer a byte-identical module.
 
 Per §J.7 the differing fields are enumerated FIRST: only wall-clock fields may
 differ (``timestamp``, ``generated_at``, ``findings[].timestamp``,
@@ -63,7 +66,7 @@ def _run_tree(tree: Path, port: int, out: Path) -> None:
     base = out / "report"
     cmd = [sys.executable, str(tree / "main.py"),
            "--url", f"http://127.0.0.1:{port}/",
-           "--modules", "headers,info,crypto",
+           "--modules", "headers,crypto",
            "--threads", "1", "--delay", "0",
            "--json", "--sarif", "--markdown", "-o", str(base)]
     proc = subprocess.run(cmd, cwd=str(tree), capture_output=True, text=True,

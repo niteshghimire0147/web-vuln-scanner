@@ -19,7 +19,8 @@ from typing import Any, Dict, Tuple
 
 #: Closed vocabulary, in documentation order. ``other`` is never mappable.
 FINDING_KINDS: Tuple[str, ...] = (
-    "sql_injection", "xss", "ssrf", "access_control", "authentication",
+    "sql_injection", "xss", "ssrf", "lfi", "ssti", "xxe", "command_injection",
+    "access_control", "authentication",
     "api_security", "ai_risk", "missing_security_header",
     "weak_security_configuration", "transport_security", "secret_exposure",
     "information_disclosure", "open_port", "service_version",
@@ -44,6 +45,11 @@ _MODULE_KINDS: Dict[str, str] = {
     "info": "information_disclosure",
     "subdomains": "subdomain_discovery",
     "vuln_lookup": "known_vulnerability",
+    # Phase 8 (§L.3): the four new injection modules (cmdi → command_injection).
+    "lfi": "lfi",
+    "ssti": "ssti",
+    "xxe": "xxe",
+    "cmdi": "command_injection",
 }
 
 #: Explicit finding ``type`` -> kind (used for module-less / imported findings,
@@ -56,6 +62,11 @@ _TYPE_KINDS: Dict[str, str] = {
     "tech_fingerprint": "information_disclosure",
     "subdomain_discovery": "subdomain_discovery",
     "known_vulnerability": "known_vulnerability",
+    # Phase 8 (§L.3): keys are lower-case — ``finding_kind`` lower-cases ``type``.
+    "local file inclusion": "lfi",
+    "server-side template injection": "ssti",
+    "xml external entity injection": "xxe",
+    "command injection": "command_injection",
 }
 
 #: Secondary title-keyword rules (module-less findings only), first match wins.
@@ -65,6 +76,10 @@ _TITLE_KEYWORDS: Tuple[Tuple[str, str], ...] = (
     ("cross-site scripting", "xss"),
     ("server-side request forgery", "ssrf"),
     ("ssrf", "ssrf"),
+    ("local file inclusion", "lfi"),
+    ("server-side template injection", "ssti"),
+    ("xml external entity injection", "xxe"),
+    ("command injection", "command_injection"),
     ("missing security header", "missing_security_header"),
     ("weak content-security-policy", "weak_security_configuration"),
     ("insecure cookie", "weak_security_configuration"),

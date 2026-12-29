@@ -67,6 +67,21 @@ _POLICY: Dict[Tuple[str, str], Classification] = {
     # Read-only by construction: no form submission, no clicking, no typing; the
     # route handler aborts every out-of-scope request before it is sent (§K.2).
     ("browser", "render"):       "read_only",
+    # lfi / ssti (Phase 8, §L.4): GET-only injection probes over URL parameters
+    # and GET forms — read_only. post_form stays state_changing and is never
+    # reached by the Phase 8 module code (GET-only, §L.0): the approval gate
+    # refuses it (needs_approval) before the tool runs.
+    ("lfi",     "get_inject"):   "read_only",
+    ("lfi",     "post_form"):    "state_changing",
+    ("ssti",    "get_inject"):   "read_only",
+    ("ssti",    "post_form"):    "state_changing",
+    # xxe / cmdi (Phase 8, §L.4): the same GET-only policy — get_inject is
+    # read_only, post_form stays state_changing and is never reached by the
+    # module code (GET-only, §L.0).
+    ("xxe",     "get_inject"):   "read_only",
+    ("xxe",     "post_form"):    "state_changing",
+    ("cmdi",    "get_inject"):   "read_only",
+    ("cmdi",    "post_form"):    "state_changing",
 }
 
 
