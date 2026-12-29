@@ -9,9 +9,11 @@
 
 ## Reporting a Vulnerability
 
-Please report security vulnerabilities **privately** through GitHub Security Advisories:
+Please report security vulnerabilities **privately** through either channel:
 
-**https://github.com/niteshghimire0147/web-vuln-scanner/security/advisories/new**
+- **GitHub Security Advisories** (preferred — private disclosure, spam-filtered, structured workflow):
+  https://github.com/niteshghimire0147/web-vuln-scanner/security/advisories/new
+- **Email:** niteshghimire0147@gmail.com (for those without a GitHub account)
 
 **Do NOT open a public GitHub issue for security vulnerabilities.**
 
