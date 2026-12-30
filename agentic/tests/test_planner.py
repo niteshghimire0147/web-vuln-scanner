@@ -218,3 +218,78 @@ def test_an_empty_plan_reply_is_accepted():
     client = FakeClient([_reply({"steps": []})])
     planner, _ = _planner(client)
     assert planner.plan().steps == []
+
+
+# ── Phase 4 (§I.3): per-module dropped-finding visibility in the prompt ──────
+
+def _untrusted(request):
+    """The parsed TARGET DATA payload of a captured planner request."""
+    user = request["messages"][1]["content"]
+    return user, json.loads(user.split("<<<TARGET DATA\n", 1)[1].split("\nDATA>>>", 1)[0])
+
+
+def _evidence_by_module(table):
+    return {"agentic_run": {"admitted": [], "dropped": 7, "findings_by_module": table}}
+
+
+def test_findings_by_module_is_in_the_prompt_inside_the_untrusted_block():
+    client = FakeClient([_reply(_plan(_step()))])
+    planner, _ = _planner(client)
+    table = {"headers": {"admitted": 0, "dropped": 7,
+                         "dropped_reasons": ["generic extractor: evidence field does "
+                                             "not appear verbatim"]}}
+    planner.plan(evidence_summary=_evidence_by_module(table))
+
+    request = client.requests[0]
+    system = request["messages"][0]["content"]
+    user, payload = _untrusted(request)
+
+    assert payload["findings_by_module"] == {"headers": {
+        "admitted": 0, "dropped": 7,
+        "dropped_reasons": ["generic extractor: evidence field does not appear verbatim"]}}
+    assert user.index("<<<TARGET DATA") < user.index("findings_by_module") < user.index("DATA>>>")
+    assert "findings_by_module" in system and "do not re-plan" in system
+    # the raw nested table is not repeated: only the bounded, hoisted view is shown
+    assert "findings_by_module" not in payload["evidence_summary"]["agentic_run"]
+    assert payload["evidence_summary"]["agentic_run"]["dropped"] == 7
+
+
+def test_findings_by_module_is_bounded_and_deduplicated():
+    table = {f"mod{i}": {"admitted": 0, "dropped": 100 - i, "dropped_reasons": [
+        "r1", "r2", "r3", "r4", "r5", "r4", "x" * 500]} for i in range(15)}
+    client = FakeClient([_reply(_plan(_step()))])
+    planner, _ = _planner(client)
+    planner.plan(evidence_summary=_evidence_by_module(table))
+    _, payload = _untrusted(client.requests[0])
+
+    bounded = payload["findings_by_module"]
+    assert len(bounded) == 10, "at most 10 modules"
+    assert list(bounded)[:3] == ["mod0", "mod1", "mod2"], "most-dropped modules first"
+    row = bounded["mod0"]
+    assert row["dropped_reasons"] == ["r1", "r2", "r3"], "at most 3 distinct reasons"
+    assert all(len(reason) <= 200 for reason in row["dropped_reasons"])
+
+
+def test_a_long_or_missing_reason_is_bounded_not_dropped():
+    table = {"headers": {"admitted": 2, "dropped": 1, "dropped_reasons": ["y" * 500, ""]},
+             "info": {"admitted": 1, "dropped": 0},
+             "bogus": "not-a-row"}
+    client = FakeClient([_reply(_plan(_step()))])
+    planner, _ = _planner(client)
+    planner.plan(evidence_summary=_evidence_by_module(table))
+    _, payload = _untrusted(client.requests[0])
+
+    bounded = payload["findings_by_module"]
+    assert bounded["headers"]["dropped_reasons"] == ["y" * 200]
+    assert bounded["info"] == {"admitted": 1, "dropped": 0, "dropped_reasons": []}
+    assert "bogus" not in bounded
+    assert payload["findings_by_module"] == {"headers": bounded["headers"],
+                                             "info": bounded["info"]}
+
+
+def test_a_malformed_evidence_summary_yields_an_empty_drop_view():
+    client = FakeClient([_reply(_plan(_step()))])
+    planner, _ = _planner(client)
+    planner.plan(evidence_summary={"agentic_run": {"findings_by_module": "nope"}})
+    _, payload = _untrusted(client.requests[0])
+    assert payload["findings_by_module"] == {}

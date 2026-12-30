@@ -11,8 +11,8 @@ import pytest
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..")))
 
-from agentic.evidence_store import (EvidenceCapExceeded, EvidenceStore,
-                                    EvidenceStoreError, redact)
+from agentic.evidence_store import (RESPONSE_HEADER_RETENTION, EvidenceCapExceeded,
+                                    EvidenceStore, EvidenceStoreError, redact)
 
 _ID_RE = re.compile(r"^ev-\d{6}-[0-9a-f]{16}$")
 
@@ -275,3 +275,60 @@ def test_entry_is_readable_from_disk_by_a_new_store(tmp_path):
     fresh = EvidenceStore("run1", output_dir=str(tmp_path))
     assert eid not in fresh.ids()
     assert fresh.get(eid)["response"]["body_excerpt"] == "ok"
+
+
+# ── Phase 4 (§I.2): widened response-header retention + headers_scope ────────
+
+_AUDITED_RESPONSE_HEADERS = {
+    "X-Frame-Options": "DENY",
+    "Content-Security-Policy": "default-src 'self'",
+    "X-Content-Type-Options": "nosniff",
+    "Referrer-Policy": "no-referrer",
+    "Permissions-Policy": "geolocation=()",
+    "Strict-Transport-Security": "max-age=31536000",
+    "X-XSS-Protection": "0",
+    "X-Powered-By": "PHP/8.1.0",
+    "X-AspNet-Version": "4.0.30319",
+    "X-AspNetMvc-Version": "5.2",
+    "Via": "1.1 proxy",
+}
+
+
+def test_response_headers_retain_the_audited_set_but_never_secrets(tmp_path):
+    store = _store(tmp_path)
+    headers = dict(_AUDITED_RESPONSE_HEADERS)
+    headers.update({"Set-Cookie": "session=xyz; HttpOnly", "Cookie": "a=b",
+                    "Authorization": "Bearer abc.def.ghi", "X-Custom-Internal": "nope"})
+    eid = store.record(step=0, method="GET", url="https://x.test/",
+                       response_headers=headers, response_status=200)
+    stored = store.get(eid)["response"]["headers"]
+
+    assert stored == _AUDITED_RESPONSE_HEADERS
+    assert "Set-Cookie" not in stored and "Authorization" not in stored
+    assert "X-Custom-Internal" not in stored
+    assert RESPONSE_HEADER_RETENTION == {name.lower() for name in _AUDITED_RESPONSE_HEADERS} | {
+        "content-type", "content-length", "location", "server"}
+
+
+def test_request_headers_keep_the_narrow_allow_list(tmp_path):
+    store = _store(tmp_path)
+    eid = store.record(step=0, method="GET", url="https://x.test/",
+                       request_headers={"Content-Type": "application/json",
+                                        "X-Frame-Options": "DENY",
+                                        "Authorization": "Bearer abc.def.ghi"})
+    assert store.get(eid)["request"]["headers"] == {"Content-Type": "application/json"}
+
+
+def test_headers_scope_defaults_to_allowlist_and_marks_complete_captures(tmp_path):
+    store = _store(tmp_path)
+    partial = store.record(step=0, method="GET", url="https://x.test/",
+                           response_headers={"Server": "nginx"})
+    complete = store.record(step=1, method="GET", url="https://x.test/",
+                            response_headers={"Server": "nginx"},
+                            response_headers_complete=True)
+
+    assert store.get(partial)["response"]["headers_scope"] == "allowlist"
+    assert store.get(complete)["response"]["headers_scope"] == "complete"
+    # The scope marker is persisted alongside the entry:
+    raw = (_run_dir(tmp_path) / f"{complete}.json").read_text(encoding="utf-8")
+    assert json.loads(raw)["response"]["headers_scope"] == "complete"

@@ -39,6 +39,7 @@ from agentic.anti_hallucination import SUSPECTED, UNVERIFIED, AdmitResult, admit
 from agentic.approval import NEEDS_APPROVAL
 from agentic.budget import run_tool_call
 from agentic.classify_action import classify_action, is_admin_path
+from agentic.domain_scope import in_registered_scope
 from agentic.plan import Plan, PlanStep
 from agentic.tools.base_tool import ExecutionContext, ToolResult
 from core.scope import is_allowed, is_blocked, is_in_scope
@@ -242,12 +243,25 @@ class Executor:
         value = getattr(self.budget, "tool_timeout_seconds", None)
         return float(value) if value is not None else 60.0
 
-    def _scope_refusal(self, url: str) -> Optional[Tuple[str, str]]:
-        """Block -> allow -> scope (§F, §H.3); ``None`` when the URL is permitted."""
+    def _scope_refusal(self, url: str, tool: str = "",
+                       action_kind: str = "") -> Optional[Tuple[str, str]]:
+        """Block -> allow -> scope (§F, §H.3); ``None`` when the URL is permitted.
+
+        ``subdomains``/``enumerate`` is the **one explicit scope exception**
+        (docs §I.4 amendment): its scope is the registered domain derived from
+        the authorised target (``app.example.com`` -> ``example.com``) rather
+        than the origin scope. Every other action kind — including any later
+        step against a *discovered* subdomain — is checked against the origin
+        scope as usual and is refused ``out_of_scope``.
+        """
         if is_blocked(url, self.block_hosts):
             return "host blocked", "host_blocked"
         if self.allow_hosts and not is_allowed(url, self.allow_hosts):
             return f"host not allowed: {url}", "host_not_allowed"
+        if tool == "subdomains" and action_kind == "enumerate":
+            if in_registered_scope(url, self.scope):
+                return None
+            return f"target out of scope: {url}", "out_of_scope"
         if not is_in_scope(url, self.scope):
             return f"target out of scope: {url}", "out_of_scope"
         return None
@@ -354,7 +368,7 @@ class Executor:
                 started)
 
         # 4. Host policy, re-validated before every action: block -> allow -> scope.
-        refusal = self._scope_refusal(record.url)
+        refusal = self._scope_refusal(record.url, tool_name, action_kind)
         if refusal is not None:
             error, reason = refusal
             return self._refuse(record, "skipped", error, reason, started)
@@ -402,6 +416,7 @@ class Executor:
             coverage=self.coverage,
             allow_hosts=list(self.allow_hosts) if self.allow_hosts is not None else None,
             block_hosts=list(self.block_hosts) if self.block_hosts is not None else None,
+            tool_timeout=self._tool_timeout(),
         )
         result = run_tool_call(tool, inputs, ctx, timeout=self._tool_timeout())
         record.result = _result_summary(result)

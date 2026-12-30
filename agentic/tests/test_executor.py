@@ -686,12 +686,15 @@ def test_the_executor_drives_the_real_headers_tool(tmp_path):
 
     assert record.status == "ok" and record.classification == "read_only"
     assert record.tool == "headers" and record.step == 1
-    # Header findings are not verbatim response-body signals: the gate refuses
-    # to admit them (fail closed, §0.6) and records each refusal with a reason.
-    assert record.admitted_findings == []
-    assert record.dropped_findings, "the headers module returns missing-header findings"
-    assert all(d["reason"] and d["verification_status"] == "unverified"
-               for d in record.dropped_findings)
+    # Phase 4 (§I.1): the header extractor verifies each "missing <header>"
+    # claim against the *complete* full-traffic capture, so the missing-header
+    # findings of this response are admitted — always as `suspected` only.
+    assert record.admitted_findings, "the headers module returns missing-header findings"
+    assert record.dropped_findings == []
+    for admitted in record.admitted_findings:
+        assert admitted["verification_status"] == "suspected"
+        assert admitted["verification_reason"].startswith("header extractor:")
+        assert admitted["evidence_ref"], "the decision names the capture that decided it"
     assert record.evidence_refs, "the tool call is bound to captured evidence"
     runs = [run for asset in coverage.snapshot()["assets"] for run in asset["modules_run"]]
     assert len(runs) == 1 and runs[0]["module"] == "headers" and runs[0]["status"] == "ok"

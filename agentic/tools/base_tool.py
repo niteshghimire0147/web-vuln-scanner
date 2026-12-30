@@ -66,6 +66,10 @@ class ExecutionContext:
     # (``None`` or empty = no extra restriction).
     allow_hosts: Optional[List[str]] = None
     block_hosts: Optional[List[str]] = None
+    # The budget's per-call timeout in seconds (docs §E, §I.4): the executor
+    # hands it to the tool so a child process (e.g. ``nmap``) is killed at the
+    # same bound the executor enforces around the call. ``None`` = not set.
+    tool_timeout: Optional[float] = None
 
 
 @runtime_checkable

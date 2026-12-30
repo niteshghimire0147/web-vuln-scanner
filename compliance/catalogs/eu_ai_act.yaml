@@ -1,0 +1,223 @@
+# Built-in compliance catalog — Phase 5 (docs/AGENTIC_DESIGN.md §J.6).
+# Data-only, versioned. A malformed catalog is exit 2 at run start.
+#
+# Status: 0.1-proposed — a first-draft ENGINEERING mapping. It has NOT been
+# reviewed by counsel. It is not legal advice and is not a certification.
+# Legal review is a prerequisite for commercial release (docs/COMPLIANCE.md).
+#
+# Control ids are articles of Regulation (EU) 2024/1689 (EU AI Act), which
+# entered into force on 2024-08-01. Phase-in (Art. 113): prohibited practices
+# and AI literacy from 2025-02-02; general-purpose AI models and governance
+# from 2025-08-02; high-risk Annex III systems from 2026-08-02; high-risk
+# Annex I systems from 2027-08-02. Each rationale states when the obligation
+# it cites becomes enforceable.
+#
+# Mapping discipline: a finding kind is listed only where the finding is
+# defensible evidence that the obligation is not met. Where no finding kind in
+# the scanner's vocabulary (compliance/finding_kinds.py) can evidence an
+# obligation, the control lists no finding_types and says why in its
+# description; it is still assessed and is always reported "no_finding".
+
+framework: eu_ai_act
+version: "0.1-proposed"
+effective_date: "2024-08-01"
+source: "Regulation (EU) 2024/1689 (EU AI Act)"
+disclaimer: "0.1-proposed first-draft mapping, not reviewed by counsel. This is not legal advice. A control reported as 'no finding' was assessed against this scan's findings only; it may still be non-compliant for reasons a web scan cannot observe."
+
+controls:
+  - id: Art.9
+    title: "Risk management system"
+    description: >-
+      Art. 9 requires a risk-management system for high-risk AI systems:
+      identification and estimation of risks, evaluation of risks arising
+      under intended use, and adoption of targeted risk-management measures.
+      Enforceable for high-risk Annex III systems from 2026-08-02 and for
+      Annex I systems from 2027-08-02 (Art. 113). A scan finding is a risk
+      object: an exposure or a known vulnerability the system must have
+      assessed and treated.
+    finding_types:
+      - type: open_port
+        rationale: >-
+          An internet-facing service open on the assessed host is an attack
+          surface the risk-management system must identify, evaluate and
+          treat (Art. 9(2)). Enforceable for high-risk Annex III systems from
+          2026-08-02 (Annex I: 2027-08-02).
+      - type: known_vulnerability
+        rationale: >-
+          A known vulnerability in an exposed component is a risk the
+          risk-management system must identify, evaluate and mitigate
+          (Art. 9(2)). Enforceable for high-risk Annex III systems from
+          2026-08-02 (Annex I: 2027-08-02).
+
+  - id: Art.10
+    title: "Data and data governance"
+    description: >-
+      Art. 10 sets data-governance requirements for training, validation and
+      testing data sets (relevance, representativeness, freedom from errors,
+      completeness, examination for bias). Enforceable for high-risk Annex III
+      systems from 2026-08-02 (Annex I: 2027-08-02). No finding kind in this
+      scanner's vocabulary can evidence it: a web scan observes the deployed
+      surface, never the training, validation or testing data sets.
+    finding_types: []
+
+  - id: Art.11
+    title: "Technical documentation (Annex IV)"
+    description: >-
+      Art. 11 requires technical documentation drawn up before placing the
+      system on the market, with the elements of Annex IV (general
+      description, system elements and development process, monitoring and
+      functioning, risk-management system, changes). Enforceable for
+      high-risk Annex III systems from 2026-08-02 (Annex I: 2027-08-02). No
+      finding kind in this scanner's vocabulary can evidence it: a web scan
+      cannot observe the provider's documentation.
+    finding_types: []
+
+  - id: Art.12
+    title: "Record-keeping (automatic logging)"
+    description: >-
+      Art. 12 requires high-risk AI systems to technically allow the automatic
+      recording of events (logs) over the lifetime of the system. Enforceable
+      for high-risk Annex III systems from 2026-08-02 (Annex I: 2027-08-02).
+      No finding kind in this scanner's vocabulary can evidence it: the
+      scanner does not observe the system's audit log configuration or
+      retention.
+    finding_types: []
+
+  - id: Art.14
+    title: "Human oversight"
+    description: >-
+      Art. 14 requires high-risk AI systems to be designed so that natural
+      persons can effectively oversee them (understand, remain aware of
+      automation bias, interpret output, decide not to use, intervene or
+      interrupt). Enforceable for high-risk Annex III systems from
+      2026-08-02 (Annex I: 2027-08-02). No finding kind in this scanner's
+      vocabulary can evidence it: a web scan observes technical weaknesses,
+      not the oversight measures of the deploying organisation.
+    finding_types: []
+
+  - id: Art.15
+    title: "Accuracy, robustness and cybersecurity"
+    description: >-
+      Art. 15 requires high-risk AI systems to achieve appropriate levels of
+      accuracy, robustness and cybersecurity, and to be resilient against
+      attempts by unauthorised third parties to alter their use, outputs or
+      performance by exploiting system vulnerabilities (Art. 15(5)).
+      Enforceable for high-risk Annex III systems from 2026-08-02 (Annex I:
+      2027-08-02). A web finding is a cybersecurity weakness of the deployed
+      system.
+    finding_types:
+      - type: sql_injection
+        rationale: >-
+          SQL injection lets an attacker alter the system's inputs and data;
+          Art. 15(5) requires cybersecurity that protects against exploitation
+          of system vulnerabilities. Enforceable for high-risk Annex III
+          systems from 2026-08-02 (Annex I: 2027-08-02).
+      - type: xss
+        rationale: >-
+          Cross-site scripting lets an attacker alter what the system's web
+          interface presents or executes; a vulnerability Art. 15(5) requires
+          the system to be protected against. Enforceable for high-risk
+          Annex III systems from 2026-08-02 (Annex I: 2027-08-02).
+      - type: ssrf
+        rationale: >-
+          Server-side request forgery lets an attacker use the system to reach
+          internal services; an exploitable vulnerability under Art. 15(5).
+          Enforceable for high-risk Annex III systems from 2026-08-02
+          (Annex I: 2027-08-02).
+      - type: access_control
+        rationale: >-
+          Broken access control exposes data or functions to unauthorised
+          users; a cybersecurity weakness of the system under Art. 15(5).
+          Enforceable for high-risk Annex III systems from 2026-08-02
+          (Annex I: 2027-08-02).
+      - type: authentication
+        rationale: >-
+          A broken authentication mechanism allows unauthorised access to the
+          system; a cybersecurity weakness under Art. 15(5). Enforceable for
+          high-risk Annex III systems from 2026-08-02 (Annex I: 2027-08-02).
+      - type: api_security
+        rationale: >-
+          An API weakness (authorisation, rate limiting, CORS, exposed API
+          documentation) exposes the system's interfaces; a cybersecurity
+          weakness under Art. 15(5). Enforceable for high-risk Annex III
+          systems from 2026-08-02 (Annex I: 2027-08-02).
+      - type: ai_risk
+        rationale: >-
+          An LLM-specific weakness (prompt injection, insecure output
+          handling, excessive agency) is an adversarial manipulation or
+          robustness failure of the system under Art. 15(1)-(5). Enforceable
+          for high-risk Annex III systems from 2026-08-02 (Annex I:
+          2027-08-02).
+      - type: missing_security_header
+        rationale: >-
+          A missing browser security header (CSP, HSTS, X-Frame-Options,
+          Referrer-Policy, ...) removes a hardening control on the system's
+          web interface; a cybersecurity weakness under Art. 15(5).
+          Enforceable for high-risk Annex III systems from 2026-08-02
+          (Annex I: 2027-08-02).
+      - type: weak_security_configuration
+        rationale: >-
+          A weak security configuration (permissive CSP, insecure cookie, a
+          sensitive parameter transmitted in a URL) is a cybersecurity
+          weakness of the system under Art. 15(5). Enforceable for high-risk
+          Annex III systems from 2026-08-02 (Annex I: 2027-08-02).
+      - type: transport_security
+        rationale: >-
+          Cleartext transport, a missing or too-short HSTS policy or a TLS
+          weakness exposes the system's traffic; a cybersecurity weakness
+          under Art. 15(5). Enforceable for high-risk Annex III systems from
+          2026-08-02 (Annex I: 2027-08-02).
+      - type: secret_exposure
+        rationale: >-
+          A credential or secret disclosed in an HTTP response gives
+          unauthorised parties access to the system; a cybersecurity failure
+          under Art. 15(5). Enforceable for high-risk Annex III systems from
+          2026-08-02 (Annex I: 2027-08-02).
+      - type: information_disclosure
+        rationale: >-
+          Exposed sensitive files, verbose errors or directory listings
+          disclose internal information about the system; a confidentiality
+          weakness under Art. 15(5). Enforceable for high-risk Annex III
+          systems from 2026-08-02 (Annex I: 2027-08-02).
+      - type: known_vulnerability
+        rationale: >-
+          A known vulnerability in an exposed component is an exploitable
+          weakness the system must be protected against under Art. 15(5).
+          Enforceable for high-risk Annex III systems from 2026-08-02
+          (Annex I: 2027-08-02).
+      - type: lfi
+        rationale: >-
+          Local file inclusion lets an attacker read arbitrary files on the
+          system; a vulnerability Art. 15(5) requires the system to be
+          protected against. Enforceable for high-risk Annex III systems from
+          2026-08-02 (Annex I: 2027-08-02).
+      - type: ssti
+        rationale: >-
+          Server-side template injection lets an attacker execute template
+          expressions on the system's server; a cybersecurity weakness under
+          Art. 15(5). Enforceable for high-risk Annex III systems from
+          2026-08-02 (Annex I: 2027-08-02).
+      - type: xxe
+        rationale: >-
+          XML external entity injection lets an attacker read server files
+          through the system's XML parser; an exploitable vulnerability under
+          Art. 15(5). Enforceable for high-risk Annex III systems from
+          2026-08-02 (Annex I: 2027-08-02).
+      - type: command_injection
+        rationale: >-
+          OS command injection lets an attacker execute commands on the
+          system's server; a cybersecurity failure under Art. 15(5).
+          Enforceable for high-risk Annex III systems from 2026-08-02
+          (Annex I: 2027-08-02).
+
+  - id: Art.17
+    title: "Quality management system"
+    description: >-
+      Art. 17 requires a documented quality management system covering
+      regulatory-compliance strategy, design control, testing and validation,
+      data management, risk management, post-market monitoring and incident
+      reporting. Enforceable for high-risk Annex III systems from 2026-08-02
+      (Annex I: 2027-08-02). No finding kind in this scanner's vocabulary can
+      evidence it: a web scan does not observe the provider's management
+      system.
+    finding_types: []

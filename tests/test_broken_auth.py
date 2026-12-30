@@ -20,7 +20,9 @@ import pytest
 import responses as rmock
 import requests
 
+from modules import broken_auth_scanner
 from modules.broken_auth_scanner import BrokenAuthScanner
+from utils.config import Config
 
 TARGET = "http://auth.local"
 
@@ -168,3 +170,82 @@ def test_lockout_429_suppresses_finding():
     s = make_scanner()
     s._test_account_lockout(login)
     assert s.findings == []
+
+
+# ── Credential-attempt cap (account-lockout safety) ─────────────────────────
+
+def test_max_credential_tests_default_is_eight():
+    """Default per-login cap is 8 — a higher value risks locking real accounts."""
+    assert BrokenAuthScanner.MAX_CREDENTIAL_TESTS == 8
+
+
+def test_max_credential_tests_defaults_when_config_absent(monkeypatch):
+    monkeypatch.setattr(broken_auth_scanner, "load_config", lambda *a, **k: Config({}))
+    assert make_scanner()._max_credential_tests() == 8
+
+
+def test_max_credential_tests_is_configurable(monkeypatch):
+    monkeypatch.setattr(broken_auth_scanner, "load_config",
+                        lambda *a, **k: Config({"auth": {"max_credential_tests": 3}}))
+    assert make_scanner()._max_credential_tests() == 3
+
+
+def test_max_credential_tests_invalid_value_falls_back(monkeypatch):
+    """Non-numeric values fall back to the low default instead of guessing."""
+    for bad in ("not-a-number", "", True, None):
+        monkeypatch.setattr(broken_auth_scanner, "load_config",
+                            lambda *a, **k: Config({"auth": {"max_credential_tests": bad}}))
+        assert make_scanner()._max_credential_tests() == 8
+
+
+def test_max_credential_tests_negative_value_falls_back(monkeypatch):
+    """A negative cap is nonsense and falls back to the low default."""
+    monkeypatch.setattr(broken_auth_scanner, "load_config",
+                        lambda *a, **k: Config({"auth": {"max_credential_tests": -3}}))
+    assert make_scanner()._max_credential_tests() == 8
+
+
+class _LoginForm:
+    status_code = 200
+    text = '<form><input type="password" name="pw"></form>'
+
+    def __init__(self, url):
+        self.url = url
+
+
+def test_max_credential_tests_zero_means_no_credential_attempts(monkeypatch):
+    """0 disables the default-credential attempts (no real account is touched)."""
+    monkeypatch.setattr(broken_auth_scanner, "load_config",
+                        lambda *a, **k: Config({"auth": {"max_credential_tests": 0}}))
+    scanner = make_scanner()
+    assert scanner._max_credential_tests() == 0
+    attempts = []
+
+    def fake_login(login_url, username, password):
+        attempts.append((username, password))
+        return _LoginForm(login_url)
+
+    scanner._login_attempt = fake_login
+    scanner._test_default_credentials(f"{TARGET}/login")
+    defaults = set(BrokenAuthScanner.default_credentials())
+    assert [pair for pair in attempts if pair in defaults] == []
+    assert all(u == "definitely_invalid_user_xyz" for u, _p in attempts)
+
+
+def test_max_credential_tests_custom_value_bounds_the_attempts(monkeypatch):
+    """A custom auth.max_credential_tests caps the pairs tried per login URL."""
+    monkeypatch.setattr(broken_auth_scanner, "load_config",
+                        lambda *a, **k: Config({"auth": {"max_credential_tests": 2}}))
+    scanner = make_scanner()
+    assert scanner._max_credential_tests() == 2
+    attempts = []
+
+    def fake_login(login_url, username, password):
+        attempts.append((username, password))
+        return _LoginForm(login_url)
+
+    scanner._login_attempt = fake_login
+    scanner._test_default_credentials(f"{TARGET}/login")
+    defaults = set(BrokenAuthScanner.default_credentials())
+    assert len([pair for pair in attempts if pair in defaults]) == 2
+    assert scanner.findings == []

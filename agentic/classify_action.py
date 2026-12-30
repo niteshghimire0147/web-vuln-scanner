@@ -48,6 +48,40 @@ _POLICY: Dict[Tuple[str, str], Classification] = {
     # is a separate, state_changing action_kind.
     ("ai",      "chat_probe"):   "read_only",
     ("ai",      "live_post"):    "state_changing",
+    # nmap (Phase 4, §I.4): read-only reconnaissance of the one in-scope host.
+    # ``safe_script`` runs only the frozen safe-category NSE allow-list in
+    # ``agentic/tools/nmap_tool.py`` — never vuln/exploit/brute/dos/intrusive.
+    ("nmap",    "port_scan"):    "read_only",
+    ("nmap",    "version_scan"): "read_only",
+    ("nmap",    "safe_script"):  "read_only",
+    # subdomains (Phase 4, §I.4): DNS-only enumeration of the registered domain
+    # derived from the authorised target — the one documented scope exception
+    # (enforced in agentic/executor.py + agentic/domain_scope.py).
+    ("subdomains", "enumerate"): "read_only",
+    # server_analysis (Phase 4, §I.4, 4c): one read-only GET + local parse.
+    ("server_analysis", "get"):  "read_only",
+    # vuln_lookup (Phase 4, §I.4, 4c): offline lookup in the local operator DB —
+    # no outbound request of any kind.
+    ("vuln_lookup", "lookup"):   "read_only",
+    # browser (Phase 6, §K.1): headless render + DOM/JS/network inspection only.
+    # Read-only by construction: no form submission, no clicking, no typing; the
+    # route handler aborts every out-of-scope request before it is sent (§K.2).
+    ("browser", "render"):       "read_only",
+    # lfi / ssti (Phase 8, §L.4): GET-only injection probes over URL parameters
+    # and GET forms — read_only. post_form stays state_changing and is never
+    # reached by the Phase 8 module code (GET-only, §L.0): the approval gate
+    # refuses it (needs_approval) before the tool runs.
+    ("lfi",     "get_inject"):   "read_only",
+    ("lfi",     "post_form"):    "state_changing",
+    ("ssti",    "get_inject"):   "read_only",
+    ("ssti",    "post_form"):    "state_changing",
+    # xxe / cmdi (Phase 8, §L.4): the same GET-only policy — get_inject is
+    # read_only, post_form stays state_changing and is never reached by the
+    # module code (GET-only, §L.0).
+    ("xxe",     "get_inject"):   "read_only",
+    ("xxe",     "post_form"):    "state_changing",
+    ("cmdi",    "get_inject"):   "read_only",
+    ("cmdi",    "post_form"):    "state_changing",
 }
 
 

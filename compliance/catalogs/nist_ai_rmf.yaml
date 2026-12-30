@@ -1,0 +1,257 @@
+# Built-in compliance catalog — Phase 5 (docs/AGENTIC_DESIGN.md §J.6).
+# Data-only, versioned. A malformed catalog is exit 2 at run start.
+#
+# Status: 0.1-proposed — a first-draft ENGINEERING mapping. It has NOT been
+# reviewed by counsel. It is not legal advice and is not a certification.
+# Legal review is a prerequisite for commercial release (docs/COMPLIANCE.md).
+#
+# Maps against the NIST AI Risk Management Framework (AI RMF 1.0, NIST AI
+# 100-1, January 2023) — the 1.0 release; the framework is being revised and
+# this catalog has NOT been re-checked against any later draft. Control ids
+# are AI RMF 1.0 Core elements: category ids where the category text is the
+# closest fit (GV.6, MP.4, ME.2, ME.3) and the subcategory MG.1.3 (quoted
+# verbatim from AI RMF 1.0 Table 4). The AI RMF is voluntary guidance, not a
+# regulation.
+#
+# Mapping discipline: a finding kind is listed only where the finding is
+# defensible evidence bearing on the outcome. Where no finding kind in the
+# scanner's vocabulary (compliance/finding_kinds.py) can evidence an element,
+# the control lists no finding_types and says why in its description; it is
+# still assessed and is always reported "no_finding".
+
+framework: nist_ai_rmf
+version: "0.1-proposed"
+effective_date: "2023-01-26"
+source: "NIST AI Risk Management Framework (AI RMF 1.0, NIST AI 100-1)"
+disclaimer: "0.1-proposed first-draft mapping, not reviewed by counsel. This is not legal advice. A control reported as 'no finding' was assessed against this scan's findings only; it may still be non-compliant for reasons a web scan cannot observe."
+
+controls:
+  - id: GV.6
+    title: "Third-party and supply-chain AI risk policies and procedures"
+    description: >-
+      GOVERN 6 (AI RMF 1.0): policies and procedures are in place to address
+      AI risks and benefits arising from third-party software and data and
+      other supply chain issues. A disclosed component version and a known
+      vulnerability in third-party software are the risks this element
+      addresses.
+    finding_types:
+      - type: known_vulnerability
+        rationale: >-
+          A known vulnerability in third-party software the AI system exposes
+          is an AI risk arising from third-party software that GOVERN 6
+          requires policies and procedures to address. First-draft mapping.
+      - type: service_version
+        rationale: >-
+          A disclosed third-party component version identifies supply-chain
+          software in use; addressing the risks of that software is what
+          GOVERN 6 requires policies and procedures for. First-draft mapping.
+
+  - id: MP.4
+    title: "Risks and benefits mapped for all components incl. third-party"
+    description: >-
+      MAP 4 (AI RMF 1.0): risks and benefits are mapped for all components of
+      the AI system including third-party software and data. No finding kind
+      in this scanner's vocabulary can evidence it: whether component risks
+      were mapped is an organisational practice a web scan does not observe.
+    finding_types: []
+
+  - id: ME.2
+    title: "AI systems are evaluated for trustworthy characteristics"
+    description: >-
+      MEASURE 2 (AI RMF 1.0): AI systems are evaluated for trustworthy
+      characteristics (valid and reliable, safe, secure and resilient,
+      accountable and transparent, explainable and interpretable, privacy,
+      fair with harmful bias managed). A security finding is an unfavourable
+      evaluation result for the secure-and-resilient characteristic.
+    finding_types:
+      - type: sql_injection
+        rationale: >-
+          An SQL injection finding is an unfavourable evaluation result for
+          the secure-and-resilient trustworthy characteristic MEASURE 2
+          requires to be evaluated and documented. First-draft mapping.
+      - type: xss
+        rationale: >-
+          A cross-site scripting finding is an unfavourable evaluation result
+          for the secure-and-resilient trustworthy characteristic MEASURE 2
+          requires to be evaluated and documented. First-draft mapping.
+      - type: ssrf
+        rationale: >-
+          A server-side request forgery finding is an unfavourable evaluation
+          result for the secure-and-resilient trustworthy characteristic
+          MEASURE 2 requires to be evaluated and documented. First-draft
+          mapping.
+      - type: access_control
+        rationale: >-
+          A broken access control finding is an unfavourable evaluation result
+          for the secure-and-resilient trustworthy characteristic MEASURE 2
+          requires to be evaluated and documented. First-draft mapping.
+      - type: authentication
+        rationale: >-
+          A broken authentication finding is an unfavourable evaluation result
+          for the secure-and-resilient trustworthy characteristic MEASURE 2
+          requires to be evaluated and documented. First-draft mapping.
+      - type: api_security
+        rationale: >-
+          An API security finding is an unfavourable evaluation result for the
+          secure-and-resilient trustworthy characteristic MEASURE 2 requires
+          to be evaluated and documented. First-draft mapping.
+      - type: ai_risk
+        rationale: >-
+          An LLM-specific weakness (e.g. prompt injection) is an unfavourable
+          evaluation result for the secure-and-resilient trustworthy
+          characteristic MEASURE 2 requires to be evaluated and documented.
+          First-draft mapping.
+      - type: missing_security_header
+        rationale: >-
+          A missing security header is an unfavourable evaluation result for
+          the secure-and-resilient trustworthy characteristic MEASURE 2
+          requires to be evaluated and documented. First-draft mapping.
+      - type: weak_security_configuration
+        rationale: >-
+          A weak security configuration is an unfavourable evaluation result
+          for the secure-and-resilient trustworthy characteristic MEASURE 2
+          requires to be evaluated and documented. First-draft mapping.
+      - type: transport_security
+        rationale: >-
+          A transport security weakness is an unfavourable evaluation result
+          for the secure-and-resilient trustworthy characteristic MEASURE 2
+          requires to be evaluated and documented. First-draft mapping.
+      - type: secret_exposure
+        rationale: >-
+          An exposed credential or secret is an unfavourable evaluation result
+          for the secure-and-resilient trustworthy characteristic MEASURE 2
+          requires to be evaluated and documented. First-draft mapping.
+      - type: information_disclosure
+        rationale: >-
+          An information disclosure finding is an unfavourable evaluation
+          result for the secure-and-resilient trustworthy characteristic
+          MEASURE 2 requires to be evaluated and documented. First-draft
+          mapping.
+      - type: known_vulnerability
+        rationale: >-
+          A known vulnerability in an exposed component is an unfavourable
+          evaluation result for the secure-and-resilient trustworthy
+          characteristic MEASURE 2 requires to be evaluated and documented.
+          First-draft mapping.
+      - type: lfi
+        rationale: >-
+          A local file inclusion finding is an unfavourable evaluation result
+          for the secure-and-resilient trustworthy characteristic MEASURE 2
+          requires to be evaluated and documented. First-draft mapping.
+      - type: ssti
+        rationale: >-
+          A server-side template injection finding is an unfavourable
+          evaluation result for the secure-and-resilient trustworthy
+          characteristic MEASURE 2 requires to be evaluated and documented.
+          First-draft mapping.
+      - type: xxe
+        rationale: >-
+          An XML external entity injection finding is an unfavourable
+          evaluation result for the secure-and-resilient trustworthy
+          characteristic MEASURE 2 requires to be evaluated and documented.
+          First-draft mapping.
+      - type: command_injection
+        rationale: >-
+          An OS command injection finding is an unfavourable evaluation result
+          for the secure-and-resilient trustworthy characteristic MEASURE 2
+          requires to be evaluated and documented. First-draft mapping.
+
+  - id: ME.3
+    title: "Mechanisms for tracking identified AI risks over time"
+    description: >-
+      MEASURE 3 (AI RMF 1.0): mechanisms for tracking identified AI risks over
+      time are in place. A disclosed component version and a known
+      vulnerability in it are risks that must be tracked as the deployment
+      and its third-party components change.
+    finding_types:
+      - type: known_vulnerability
+        rationale: >-
+          A known vulnerability in an exposed component is an identified AI
+          risk that MEASURE 3 requires to be tracked over time as components
+          and disclosures change. First-draft mapping.
+      - type: service_version
+        rationale: >-
+          A disclosed component version identifies software whose exposure to
+          known vulnerabilities must be re-assessed over time; MEASURE 3
+          requires mechanisms for tracking identified risks. First-draft
+          mapping.
+
+  - id: MG.1.3
+    title: "Responses to high-priority AI risks are planned and documented"
+    description: >-
+      MANAGE 1.3 (AI RMF 1.0, quoted): "Responses to the AI risks deemed high
+      priority, as identified by the map function, are developed, planned, and
+      documented. Risk response options can include mitigating, transferring,
+      avoiding, or accepting." A confirmed exploitable flaw is a high-priority
+      risk that needs a documented response.
+    finding_types:
+      - type: sql_injection
+        rationale: >-
+          An exploitable SQL injection is a high-priority risk requiring a
+          documented response (mitigate, transfer, avoid or accept) under
+          MANAGE 1.3. First-draft mapping.
+      - type: xss
+        rationale: >-
+          An exploitable cross-site scripting flaw is a high-priority risk
+          requiring a documented response (mitigate, transfer, avoid or accept)
+          under MANAGE 1.3. First-draft mapping.
+      - type: ssrf
+        rationale: >-
+          An exploitable server-side request forgery flaw is a high-priority
+          risk requiring a documented response (mitigate, transfer, avoid or
+          accept) under MANAGE 1.3. First-draft mapping.
+      - type: access_control
+        rationale: >-
+          A broken access control flaw is a high-priority risk requiring a
+          documented response (mitigate, transfer, avoid or accept) under
+          MANAGE 1.3. First-draft mapping.
+      - type: authentication
+        rationale: >-
+          A broken authentication mechanism is a high-priority risk requiring
+          a documented response (mitigate, transfer, avoid or accept) under
+          MANAGE 1.3. First-draft mapping.
+      - type: api_security
+        rationale: >-
+          An exploitable API security flaw is a high-priority risk requiring a
+          documented response (mitigate, transfer, avoid or accept) under
+          MANAGE 1.3. First-draft mapping.
+      - type: ai_risk
+        rationale: >-
+          An LLM-specific weakness (e.g. prompt injection) is a high-priority
+          risk requiring a documented response (mitigate, transfer, avoid or
+          accept) under MANAGE 1.3. First-draft mapping.
+      - type: transport_security
+        rationale: >-
+          A transport security weakness is a high-priority risk requiring a
+          documented response (mitigate, transfer, avoid or accept) under
+          MANAGE 1.3. First-draft mapping.
+      - type: secret_exposure
+        rationale: >-
+          An exposed credential or secret is a high-priority risk requiring a
+          documented response (mitigate, transfer, avoid or accept) under
+          MANAGE 1.3. First-draft mapping.
+      - type: known_vulnerability
+        rationale: >-
+          A known vulnerability in an exposed component is a high-priority
+          risk requiring a documented response (mitigate, transfer, avoid or
+          accept) under MANAGE 1.3. First-draft mapping.
+      - type: lfi
+        rationale: >-
+          An exploitable local file inclusion flaw is a high-priority risk
+          requiring a documented response (mitigate, transfer, avoid or accept)
+          under MANAGE 1.3. First-draft mapping.
+      - type: ssti
+        rationale: >-
+          An exploitable server-side template injection flaw is a high-priority
+          risk requiring a documented response (mitigate, transfer, avoid or
+          accept) under MANAGE 1.3. First-draft mapping.
+      - type: xxe
+        rationale: >-
+          An exploitable XML external entity injection flaw is a high-priority
+          risk requiring a documented response (mitigate, transfer, avoid or
+          accept) under MANAGE 1.3. First-draft mapping.
+      - type: command_injection
+        rationale: >-
+          An exploitable OS command injection flaw is a high-priority risk
+          requiring a documented response (mitigate, transfer, avoid or accept)
+          under MANAGE 1.3. First-draft mapping.

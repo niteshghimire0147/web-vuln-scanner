@@ -72,6 +72,15 @@ STOP_REASONS: Tuple[str, ...] = (
 USAGE_PROVIDER = "openai_compatible"       # docs/AGENTIC_DESIGN.md §F.2
 DEFAULT_MAX_ITERATIONS = 8
 _DROPPED_REASON_LIMIT = 20
+# Bounds on the per-module drop view shared with the planner (docs §I.3).
+_DROPPED_REASONS_PER_MODULE = 3
+_DROPPED_REASON_CHARS = 200
+_PLANNER_MODULE_LIMIT = 10
+
+
+def _bounded_reason(reason: Any) -> str:
+    """One drop reason: whitespace-collapsed and bounded to 200 characters."""
+    return " ".join(str(reason or "").split())[:_DROPPED_REASON_CHARS]
 
 
 class _Stop(Exception):
@@ -577,9 +586,13 @@ class Orchestrator:
     def _planner_evidence(self) -> Dict[str, Any]:
         """The caller's context plus a bounded view of the run's own findings."""
         summary = dict(self.evidence_summary)
+        ordered = sorted(self._module_rows().items(),
+                         key=lambda item: (-item[1]["dropped"], -item[1]["admitted"],
+                                           item[0]))
         summary["agentic_run"] = {
             "admitted": [self._finding_row(f) for f in self._findings[-_DROPPED_REASON_LIMIT:]],
             "dropped": len(self._dropped),
+            "findings_by_module": dict(ordered[:_PLANNER_MODULE_LIMIT]),
         }
         return summary
 
@@ -588,15 +601,36 @@ class Orchestrator:
         return {"admitted": [self._finding_row(f) for f in self._findings],
                 "dropped": len(self._dropped)}
 
+    def _module_rows(self) -> Dict[str, Dict[str, Any]]:
+        """Per-module admitted/dropped counts and up to 3 distinct drop reasons.
+
+        The single source both the run record's ``findings_summary`` and the
+        planner's ``findings_by_module`` are built from (docs §I.3), so the
+        prompt and the run record agree. Reasons are whitespace-collapsed and
+        bounded to 200 chars; target-derived text never leaves the run.
+        """
+        rows: Dict[str, Dict[str, Any]] = {}
+        for finding in self._findings:
+            key = str(finding.get("module") or "")
+            rows.setdefault(key, {"admitted": 0, "dropped": 0,
+                                  "dropped_reasons": []})["admitted"] += 1
+        for dropped in self._dropped:
+            key = str(dropped.get("module") or "")
+            row = rows.setdefault(key, {"admitted": 0, "dropped": 0,
+                                        "dropped_reasons": []})
+            row["dropped"] += 1
+            reason = _bounded_reason(dropped.get("reason"))
+            if reason and reason not in row["dropped_reasons"]:
+                row["dropped_reasons"].append(reason)
+        for row in rows.values():
+            row["dropped_reasons"] = row["dropped_reasons"][:_DROPPED_REASONS_PER_MODULE]
+        return rows
+
     def _findings_summary(self) -> Dict[str, Any]:
         """The run-record findings summary: post-gate counts, modules, drop reasons."""
         modules: Dict[str, Dict[str, int]] = {}
-        for finding in self._findings:
-            key = str(finding.get("module") or "")
-            modules.setdefault(key, {"admitted": 0, "dropped": 0})["admitted"] += 1
-        for dropped in self._dropped:
-            key = str(dropped.get("module") or "")
-            modules.setdefault(key, {"admitted": 0, "dropped": 0})["dropped"] += 1
+        for module, row in self._module_rows().items():
+            modules[module] = {"admitted": row["admitted"], "dropped": row["dropped"]}
         return {
             "admitted": len(self._findings),
             "dropped": len(self._dropped),

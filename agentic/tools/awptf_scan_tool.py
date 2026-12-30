@@ -30,7 +30,7 @@ import json
 import threading
 import time
 from typing import Any, Dict, Iterator, List, Optional
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 from agentic.tools.base_tool import ExecutionContext, ToolResult, make_result
 from core.scope import is_allowed, is_blocked, is_in_scope
@@ -45,6 +45,10 @@ from modules.broken_auth_scanner import BrokenAuthScanner
 from modules.ssrf_scanner import SSRFScanner
 from modules.api_scanner import APIScanner
 from modules.ai_scanner import AIScanner
+from modules.lfi_scanner import LfiScanner
+from modules.ssti_scanner import SstiScanner
+from modules.xxe_scanner import XxeScanner
+from modules.cmdi_scanner import CmdiScanner
 
 # module name -> {class, declared worst-case side_effect}. The declared
 # side_effect is the whole module's worst case; per-action policy is
@@ -66,6 +70,14 @@ MODULE_SPECS: Dict[str, Dict[str, Any]] = {
     "ssrf":    {"cls": SSRFScanner,                  "side_effect": "state_changing"},
     "api":     {"cls": APIScanner,                   "side_effect": "state_changing"},
     "ai":      {"cls": AIScanner,                    "side_effect": "state_changing"},
+    # Phase 8 (§L.4): GET-only injection modules. The declared worst case is
+    # state_changing because post_form is state-changing; the per-action policy
+    # is agentic.classify_action, which classifies get_inject as read_only.
+    "lfi":     {"cls": LfiScanner,                   "side_effect": "state_changing"},
+    "ssti":    {"cls": SstiScanner,                  "side_effect": "state_changing"},
+    # Phase 8 (§L.4), batch 8b: GET-only xxe (query-parameter XML) and cmdi.
+    "xxe":     {"cls": XxeScanner,                   "side_effect": "state_changing"},
+    "cmdi":    {"cls": CmdiScanner,                  "side_effect": "state_changing"},
 }
 
 
@@ -81,6 +93,74 @@ def _body_text(value: Any) -> Optional[str]:
         return json.dumps(value, default=str)
     except (TypeError, ValueError):          # pragma: no cover - defensive
         return str(value)
+
+
+# ── bounded payload generation (Phase 4, §I.5) ───────────────────────────────
+
+#: At most this many payload strings per step.
+MAX_STEP_PAYLOADS = 5
+#: Each payload: printable, single line, at most this many characters.
+PAYLOAD_MAX_CHARS = 120
+#: Tools whose GET-injection check accepts step payloads (unchanged module code).
+PAYLOAD_MODULES = ("sqli", "xss")
+#: Query parameters of one URL that a payload step will test.
+MAX_URL_PARAMS = 20
+
+#: Exploit-class markers that are never accepted as a step payload (§I.0, §I.5):
+#: the payloads are detection probes only — no file writes, command shells,
+#: data destruction or privilege changes.
+PAYLOAD_DENY = (
+    "into outfile", "into dumpfile", "load_file", "xp_cmdshell", "drop table",
+    "truncate table", "delete from", "insert into", "grant ", "shutdown",
+    "--os-shell", "webshell", "web shell",
+)
+
+
+def validated_payloads(value: Any) -> List[str]:
+    """Validate a step's ``inputs['payloads']`` (docs §I.5).
+
+    At most :data:`MAX_STEP_PAYLOADS` non-empty printable single-line strings of
+    at most :data:`PAYLOAD_MAX_CHARS` characters, none carrying an exploit-class
+    marker (:data:`PAYLOAD_DENY`). Anything else raises :class:`ValueError`, so
+    the plan / step is refused before a request is made.
+    """
+    if value is None:
+        return []
+    if not isinstance(value, (list, tuple)):
+        raise ValueError("inputs['payloads'] must be a list of strings")
+    if len(value) > MAX_STEP_PAYLOADS:
+        raise ValueError(
+            f"inputs['payloads'] accepts at most {MAX_STEP_PAYLOADS} payloads")
+    payloads: List[str] = []
+    for index, item in enumerate(value):
+        if not isinstance(item, str) or not item.strip():
+            raise ValueError(f"inputs['payloads'][{index}] must be a non-empty string")
+        if len(item) > PAYLOAD_MAX_CHARS:
+            raise ValueError(
+                f"inputs['payloads'][{index}] is longer than {PAYLOAD_MAX_CHARS} "
+                "characters")
+        if any(ch in item for ch in "\r\n\t") or not item.isprintable():
+            raise ValueError(
+                f"inputs['payloads'][{index}] must be a single printable line")
+        lowered = item.lower()
+        for marker in PAYLOAD_DENY:
+            if marker in lowered:
+                raise ValueError(
+                    f"inputs['payloads'][{index}] is an exploit-class payload "
+                    f"({marker!r} is not accepted)")
+        payloads.append(item)
+    return payloads
+
+
+def _query_params(url: str) -> List[Dict[str, str]]:
+    """``[{"url": url, "param_name": name}]`` for the URL's query parameters."""
+    try:
+        query = urlsplit(url).query
+    except ValueError:
+        return []
+    names = list(dict.fromkeys(name for name in parse_qs(query, keep_blank_values=True)
+                               if name))
+    return [{"url": url, "param_name": name} for name in names[:MAX_URL_PARAMS]]
 
 
 class _Recorder:
@@ -102,6 +182,7 @@ class _Recorder:
         response_status: Optional[int] = None,
         response_headers: Optional[Dict[str, Any]] = None,
         response_body: Optional[str] = None,
+        response_headers_complete: bool = False,
     ) -> str:
         eid = self.store.record(
             step=self.step, method=method, url=url,
@@ -110,6 +191,7 @@ class _Recorder:
             response_status=response_status,
             response_headers=dict(response_headers or {}),
             response_body=response_body,
+            response_headers_complete=response_headers_complete,
         )
         with self._lock:
             self.ids.append(eid)
@@ -186,6 +268,7 @@ class RecordingSession:
             response_status=getattr(resp, "status_code", None),
             response_headers=dict(getattr(resp, "headers", {}) or {}),
             response_body=body_text,
+            response_headers_complete=True,     # the complete response header map (§H.4)
         )
 
     def _record_failure(self, method: str, url: str, kwargs: Dict[str, Any]) -> None:
@@ -246,15 +329,26 @@ class AwptfScanTool:
         url = inputs.get("url")
         if not url or not isinstance(url, str):
             raise ValueError("inputs['url'] (str) is required")
+        # Bounded payload generation (§I.5): only for injection tool steps.
+        payloads = validated_payloads(inputs.get("payloads"))
+        if payloads and (self.name not in PAYLOAD_MODULES
+                         or inputs.get("action_kind") != "get_inject"):
+            raise ValueError(
+                f"inputs['payloads'] is only accepted for {list(PAYLOAD_MODULES)} "
+                "steps with action_kind 'get_inject'")
 
-    def _instantiate(self, url: str, ctx: ExecutionContext, session: Any = None):
-        return self._cls(
+    def _instantiate(self, url: str, ctx: ExecutionContext, session: Any = None,
+                     custom_payloads: Optional[List[str]] = None):
+        kwargs: Dict[str, Any] = dict(
             session=ctx.session if session is None else session,
             target_url=url,
             verbose=ctx.verbose,
             timeout=ctx.timeout,
             delay=ctx.delay,
         )
+        if custom_payloads:
+            kwargs["custom_payloads"] = list(custom_payloads)
+        return self._cls(**kwargs)
 
     def _record_coverage(self, ctx: ExecutionContext, url: str, inputs: dict, *,
                          status: str, finding_count: int,
@@ -309,10 +403,16 @@ class AwptfScanTool:
             session = RecordingSession(ctx.session, recorder)
 
         start = time.time()
+        payloads = validated_payloads(inputs.get("payloads"))
+        url_params = _query_params(url) if payloads else []
         try:
             with _recording_clone_session(recorder):
-                module = self._instantiate(url, ctx, session)
+                module = self._instantiate(url, ctx, session, custom_payloads=payloads)
                 findings: List[dict] = module.scan() or []
+                if url_params:
+                    # §I.5: the step's own bounded payloads go through the module's
+                    # existing get-injection check — the module code is unchanged.
+                    findings = module.scan_url_params(url_params) or []
         except Exception as exc:  # module-error isolation
             self._record_coverage(ctx, url, inputs, status="error", finding_count=0,
                                   evidence_refs=recorder.snapshot() if recorder else [])
@@ -326,6 +426,7 @@ class AwptfScanTool:
         evidence_ids: List[str] = []
         for finding in findings:
             # Tag provenance; do NOT touch verification_status here.
+            finding.setdefault("module", self.name)
             finding["source"] = "agentic"
             finding["agentic_run_id"] = ctx.run_id
             finding["agentic_step"] = ctx.step

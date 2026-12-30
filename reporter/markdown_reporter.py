@@ -22,6 +22,70 @@ def _cell(value: Any) -> str:
     return " ".join(str("" if value is None else value).split()).replace("|", "\\|")
 
 
+def _compliance_markdown(compliance: dict[str, Any]) -> list[str]:
+    """The compliance section (docs/AGENTIC_DESIGN.md §J.4) as Markdown lines.
+
+    One block per framework: catalog identity, disclaimer, a table row per
+    assessed control (status, finding count, evidence ids), the mapped findings
+    with their rationale, and the findings without a matching control. Returns
+    ``[]`` when there is no compliance block, so a report generated with
+    ``--compliance`` off is byte-identical to the previous release (§J.7).
+    """
+    frameworks = compliance.get("frameworks") or []
+    if not frameworks:
+        return []
+    lines = ["", "## Compliance Mapping", "",
+             f"> {_cell(compliance.get('disclaimer', ''))}"]
+    for fw in frameworks:
+        lines += [
+            "",
+            f"### {_cell(fw.get('framework', ''))} — catalog "
+            f"{_cell(fw.get('catalog_version', ''))} "
+            f"(effective {_cell(fw.get('effective_date', ''))})",
+            "",
+            f"Source: {_cell(fw.get('source', ''))}",
+            "",
+            f"_{_cell(fw.get('disclaimer', ''))}_",
+        ]
+        if fw.get("evidence_note"):
+            lines += ["", f"_Note: {_cell(fw.get('evidence_note'))}_"]
+        lines += ["", "| Control | Title | Status | Findings | Evidence collected |",
+                  "|---------|-------|--------|----------|---------------------|"]
+        for row in fw.get("controls_assessed", []):
+            evidence = ", ".join(f"`{_cell(e)}`"
+                                 for e in row.get("evidence_collected", [])) or "—"
+            lines.append(
+                f"| `{_cell(row.get('control_id', ''))}` | {_cell(row.get('title', ''))} "
+                f"| `{_cell(row.get('status', ''))}` "
+                f"| {_cell(row.get('findings_total', len(row.get('findings', []))))} "
+                f"| {evidence} |")
+        for row in fw.get("controls_assessed", []):
+            findings = row.get("findings", [])
+            if not findings:
+                continue
+            lines += ["", f"#### `{_cell(row.get('control_id', ''))}` — "
+                          f"{_cell(row.get('title', ''))} "
+                          f"(`{_cell(row.get('status', ''))}`)", ""]
+            for f in findings:
+                ref = (f" · `{_cell(f.get('evidence_ref'))}`"
+                       if f.get("evidence_ref") else "")
+                lines.append(
+                    f"- `{_cell(f.get('finding_fingerprint', ''))}` "
+                    f"**{_cell(f.get('title', ''))}** "
+                    f"({_cell(f.get('severity', ''))} · "
+                    f"{_cell(f.get('verification_status', ''))}{ref}) — "
+                    f"{_cell(f.get('rationale', ''))}")
+        without = fw.get("findings_without_control") or []
+        if without:
+            lines += ["", f"**Findings without a matching control ({len(without)}):**", ""]
+            for entry in without:
+                lines.append(
+                    f"- `{_cell(entry.get('finding_fingerprint', ''))}` "
+                    f"`{_cell(entry.get('finding_kind', ''))}` — "
+                    f"{_cell(entry.get('rationale', ''))}")
+    return lines
+
+
 class MarkdownReporter:
     def render(self, data: dict[str, Any]) -> str:
         target   = data.get("target", data.get("url", "Unknown"))
@@ -114,6 +178,7 @@ class MarkdownReporter:
                         f"{e.get('retry_after_seconds', '') if e.get('retry_after_seconds') is not None else '—'} | "
                         f"{e.get('classification', '')} |")
 
+        lines += _compliance_markdown(data.get("compliance") or {})
         lines += ["", f"## Findings ({len(findings)})", ""]
 
         for i, f in enumerate(findings, 1):

@@ -4,10 +4,10 @@
 
 [![CI](https://github.com/niteshghimire0147/web-vuln-scanner/actions/workflows/ci.yml/badge.svg)](https://github.com/niteshghimire0147/web-vuln-scanner/actions)
 [![Version](https://img.shields.io/badge/Version-2.1.3-blue)]()
-[![Python](https://img.shields.io/badge/Python-3.9%2B-blue?logo=python)](https://python.org)
+[![Python](https://img.shields.io/badge/Python-3.10%2B-blue?logo=python)](https://python.org)
 [![OWASP](https://img.shields.io/badge/OWASP-Top%2010%20%7C%20API%20%7C%20AI-red)](https://owasp.org)
 [![MITRE ATT&CK](https://img.shields.io/badge/MITRE-ATT%26CK%20Mapped-orange)](https://attack.mitre.org)
-[![Tests](https://img.shields.io/badge/Tests-526%20passing%2C%201%20skipped-brightgreen)]()
+[![Tests](https://img.shields.io/badge/Tests-1812%20passing%2C%205%20skipped-brightgreen)]()
 [![License](https://img.shields.io/badge/License-MIT-green)](LICENSE)
 [![Authorized Use Only](https://img.shields.io/badge/Use-Authorized%20Testing%20Only-yellow)]()
 
@@ -178,10 +178,14 @@ Each chain is mapped to MITRE ATT&CK tactics and OWASP categories. The `core/att
 | Module | OWASP Category | Detection Technique |
 |---|---|---|
 | `bac` | A01: Broken Access Control | IDOR, path traversal, forced browsing, HTTP verb tampering |
+| `lfi` | A01: Broken Access Control | Local file inclusion / path traversal over URL parameters and GET forms; frozen file-content marker pairs |
 | `crypto` | A02: Cryptographic Failures | HTTP usage, insecure cookies, missing HSTS, credential leakage |
 | `sqli` | A03: Injection | Error-based SQLi; time-based blind SQLi measured against a baseline and repeated |
 | `xss` | A03: Injection | Reflected XSS, payload injection, reflection validation |
+| `ssti` | A03: Injection | Server-side template injection: arithmetic probe plus a second-probe cross-check |
+| `cmdi` | A03: Injection | OS command injection: `id`-output markers, and timing probes measured against a baseline, repeated, with a fast control |
 | `headers` | A05: Security Misconfiguration | Missing security headers (CSP, HSTS, X-Frame-Options, XCTO) |
+| `xxe` | A05: Security Misconfiguration | XML external entity injection (in-band file read, query-parameter XML only) |
 | `auth` | A07: Identification & Authentication Failures | Default credentials through the real login form, missing lockout, unsigned or weakly signed JWTs, short session tokens |
 | `ssrf` | A10: Server-Side Request Forgery | Cloud metadata abuse, loopback, URL injection |
 
@@ -425,7 +429,6 @@ web-vuln-scanner/
 │
 ├── ingest/                       SARIF / native-JSON report import and normalisation
 ├── automation/                   Declarative profiles, bounded scheduler, state ledger
-├── awptf-web-console/            Separate web front end (FastAPI + React) that runs this scanner
 ├── research/evaluation/          Local DVWA session file (holds a session cookie: do not publish)
 ├── output/                       Generated reports (and recorded DVWA scans)
 │
@@ -439,10 +442,11 @@ web-vuln-scanner/
 │   ├── sqli.txt                  SQL injection payloads (error-based, time-based, union)
 │   ├── xss.txt                   XSS payloads with reflection marker
 │   ├── ssrf.txt                  SSRF probe targets (loopback + cloud metadata)
-│   └── bac / auth / paths / lfi / cmdi / ssti / xxe   Reserved lists (not loaded by any module)
+│   ├── lfi / cmdi / ssti / xxe   Payload files of the lfi / cmdi / ssti / xxe modules (Phase 8)
+│   └── bac / auth / paths        Appended to the hardcoded lists of bac / auth / info
 │
-├── tests/                        pytest suite (527 tests) with HTTP mocking
-├── .github/workflows/ci.yml      CI: tests (Py 3.9–3.13), bandit, Docker build
+├── tests/                        pytest suite (1812 tests) with HTTP mocking
+├── .github/workflows/ci.yml      CI: tests (Py 3.10–3.13), bandit, Docker build
 ├── pyproject.toml                Packaging + pytest/coverage/bandit/mypy config
 ├── Dockerfile                    Container image (non-root)
 └── config.yaml                   Default scan configuration
@@ -480,7 +484,7 @@ pip install -r requirements-dev.txt
 pip install -e ".[dev]"
 ```
 
-**Requirement:** Python 3.9+
+**Requirement:** Python 3.10+
 
 ### Docker
 
@@ -835,7 +839,7 @@ python main.py -u http://target.com -o myreport --json --markdown
 ## 🧪 Testing
 
 ```
-526 passed, 1 skipped   (scanner)  ·  107 passed (web console back end)  ·  14 passed (web console front end)
+1812 passed, 5 skipped   (scanner)  ·  429 passed, 2 skipped (web console back end)  ·  160 passed (web console front end)
 Coverage: 86% of the scanner, statements and branches (pytest --cov)
 ```
 
@@ -900,7 +904,7 @@ Recommended lab targets: [DVWA](http://dvwa.co.uk/), [WebGoat](https://owasp.org
 
 | Component | Technology |
 |---|---|
-| Language | Python 3.9+ (CI matrix: 3.9 – 3.13) |
+| Language | Python 3.10+ (CI matrix: 3.10 – 3.13) |
 | HTTP Client | requests ≥ 2.31.0 |
 | HTML Parsing | beautifulsoup4 ≥ 4.12.0 |
 | Configuration | PyYAML ≥ 6.0 |
@@ -1090,7 +1094,7 @@ v2.1.2 precision fixes below.
 
 ## AWPTF Web Console
 
-[`awptf-web-console/`](awptf-web-console/) is a separate application (FastAPI + React) that adds
+The **AWPTF Web Console** is a separate application (FastAPI + React), maintained in its own private repository, that adds
 multi-user access, shared targets, a live scan log, scan comparison, report downloads and an audit trail
 on top of this scanner. It runs the released CLI as a subprocess and never imports scanner code, so
 detection is identical in a pipeline and in the console. Security notes: Argon2id password hashes,
@@ -1098,8 +1102,9 @@ short-lived JWTs, roles (admin / operator / viewer), server-side scope validatio
 loopback, link-local and metadata addresses (re-checked before every scan), encrypted-at-rest session
 cookies and redaction of secrets from stored findings and downloads. Failed logins are throttled, refresh
 tokens work once and are revoked on logout, self-registration is off in production by default, and a
-production instance refuses to start with a default or short signing key. The console is still pinned to
-scanner **v2.1.2**: it does not have the v2.1.3 scanner fixes until its submodule is updated.
+production instance refuses to start with a default or short signing key. The console is pinned to
+scanner **v2.1.3** (commit `48616aa`, tag `v2.1.3-agentic-phase8`); moving the pin means updating its
+`scanner/` submodule and the `SCANNER_EXPECTED_VERSION` / `SCANNER_EXPECTED_COMMIT` values.
 See its README and `docs/SECURITY.md`.
 
 ## Known Limitations
@@ -1110,9 +1115,9 @@ See its README and `docs/SECURITY.md`.
 | Session token entropy | Estimated from one cookie's length and alphabet, so it finds short tokens, not long predictable ones |
 | Default credentials | Needs an HTML login form or conventional field names; a JavaScript-only login is not driven |
 | Measured accuracy | v2.1.2 and v2.1.3 have not been re-run on DVWA or the production site, so their precision and recall are unknown |
-| Console | Pinned to scanner v2.1.2; login throttling is per client address, so guessing spread over many addresses is not stopped; an access token stays valid up to 15 minutes after logout; the session cookie appears in the scanner's argv while a scan runs |
+| Console | Pinned to scanner v2.1.3; login throttling is per client address, so guessing spread over many addresses is not stopped; an access token stays valid up to 15 minutes after logout; the session cookie appears in the scanner's argv while a scan runs |
 | BAC / BOLA confirmation | `bac` IDOR/forced-browsing/verb-tampering and `api` BOLA stay `suspected`: a `confirmed` verdict needs sensitive-content-marker extraction (BAC) or a second identity/baseline (BOLA), both out of scope this release. Reported honestly rather than inflated to `confirmed` |
-| Payload files | `data/bac.txt`, `auth.txt`, `paths.txt`, `lfi.txt`, `cmdi.txt`, `ssti.txt`, `xxe.txt` are not loaded by any module |
+| Payload files | `data/lfi.txt`, `cmdi.txt`, `ssti.txt`, `xxe.txt` are the payload files of the `lfi` / `cmdi` / `ssti` / `xxe` modules; `data/bac.txt`, `auth.txt`, `paths.txt` are appended to the hardcoded lists of `bac` / `auth` / `info` (the hardcoded lists stay authoritative; `robots.txt` / `sitemap.xml` rows and query-only `?…` rows are skipped to keep the existing false-positive guards). `--modules all` now includes the four new modules |
 | Crawling | Depth-limited; JavaScript-rendered SPAs (React, Vue, Angular) require supplemental tooling (Playwright/Selenium) |
 | XSS | Reflection-based detection only; DOM-based and stored XSS require runtime execution or two-phase retrieval |
 | Authentication | Session cookie passthrough only: the scanner does not log in for an authenticated scan, renew tokens or handle MFA |

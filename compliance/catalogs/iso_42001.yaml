@@ -1,0 +1,175 @@
+# Built-in compliance catalog — Phase 5 (docs/AGENTIC_DESIGN.md §J.6).
+# Data-only, versioned. A malformed catalog is exit 2 at run start.
+#
+# Status: 0.1-proposed — a first-draft ENGINEERING mapping. It has NOT been
+# reviewed by counsel. It is not legal advice and is not a certification.
+# Legal review is a prerequisite for commercial release (docs/COMPLIANCE.md).
+#
+# Maps against ISO/IEC 42001:2023 (published 2023-12-01), the AI management
+# system standard. Control ids are clauses of the harmonized management-system
+# structure as used by ISO/IEC 42001: Clause 6 (planning), Clause 8
+# (operation) and Clause 9 (performance evaluation): 6.1.2 AI risk
+# assessment, 6.1.4 AI system impact assessment, 8.3 AI risk treatment,
+# 8.4 AI system impact assessment, 9.1 Monitoring, measurement, analysis and
+# evaluation, 9.2 Internal audit. The standard text is not reproduced here;
+# obtain it from ISO/IEC.
+#
+# Mapping discipline: a finding kind is listed only where the finding is
+# defensible evidence bearing on the outcome. Where no finding kind in the
+# scanner's vocabulary (compliance/finding_kinds.py) can evidence a clause,
+# the control lists no finding_types and says why in its description; it is
+# still assessed and is always reported "no_finding".
+
+framework: iso_42001
+version: "0.1-proposed"
+effective_date: "2023-12-01"
+source: "ISO/IEC 42001:2023"
+disclaimer: "0.1-proposed first-draft mapping, not reviewed by counsel. This is not legal advice. A control reported as 'no finding' was assessed against this scan's findings only; it may still be non-compliant for reasons a web scan cannot observe."
+
+controls:
+  - id: "6.1.2"
+    title: "AI risk assessment (planning)"
+    description: >-
+      Clause 6.1.2: the organisation defines and applies an AI risk assessment
+      process (risk criteria, identification, analysis, evaluation) so that
+      risks are understood before and while the AI system is operated. No
+      finding kind in this scanner's vocabulary can evidence it: whether the
+      organisation ran the assessment is not observable from the outside; the
+      findings themselves are mapped to 8.3 (risk treatment).
+    finding_types: []
+
+  - id: "6.1.4"
+    title: "AI system impact assessment (planning)"
+    description: >-
+      Clause 6.1.4: the organisation defines and applies a process to assess
+      the potential impacts of the AI system on individuals and groups of
+      individuals. No finding kind in this scanner's vocabulary can evidence
+      the planning process itself; observed impacts of data exposure are
+      mapped to 8.4 (operational impact assessment).
+    finding_types: []
+
+  - id: "8.3"
+    title: "AI risk treatment (operation)"
+    description: >-
+      Clause 8.3: the organisation operates the AI risk treatment plan — it
+      determines and implements controls for the identified risks and keeps
+      the treatment plan current. A confirmed exploitable flaw shows that the
+      risk treatment in place does not prevent the risk from materialising.
+    finding_types:
+      - type: sql_injection
+        rationale: >-
+          A confirmed SQL injection flaw shows risk treatment is not effective
+          against this identified risk (Clause 8.3). First-draft mapping.
+      - type: xss
+        rationale: >-
+          A confirmed cross-site scripting flaw shows risk treatment is not
+          effective against this identified risk (Clause 8.3). First-draft
+          mapping.
+      - type: ssrf
+        rationale: >-
+          A confirmed server-side request forgery flaw shows risk treatment is
+          not effective against this identified risk (Clause 8.3). First-draft
+          mapping.
+      - type: access_control
+        rationale: >-
+          A confirmed broken access control flaw shows risk treatment is not
+          effective against this identified risk (Clause 8.3). First-draft
+          mapping.
+      - type: authentication
+        rationale: >-
+          A broken authentication mechanism shows risk treatment is not
+          effective against this identified risk (Clause 8.3). First-draft
+          mapping.
+      - type: api_security
+        rationale: >-
+          A confirmed API security flaw shows risk treatment is not effective
+          against this identified risk (Clause 8.3). First-draft mapping.
+      - type: ai_risk
+        rationale: >-
+          An LLM-specific weakness (e.g. prompt injection) shows risk treatment
+          is not effective against this identified risk (Clause 8.3).
+          First-draft mapping.
+      - type: transport_security
+        rationale: >-
+          A transport security weakness shows risk treatment is not effective
+          against this identified risk (Clause 8.3). First-draft mapping.
+      - type: secret_exposure
+        rationale: >-
+          An exposed credential or secret shows risk treatment is not
+          effective against this identified risk (Clause 8.3). First-draft
+          mapping.
+      - type: known_vulnerability
+        rationale: >-
+          A known vulnerability in an exposed component shows risk treatment is
+          not effective against this identified risk (Clause 8.3). First-draft
+          mapping.
+      - type: lfi
+        rationale: >-
+          A confirmed local file inclusion flaw shows risk treatment is not
+          effective against this identified risk (Clause 8.3). First-draft
+          mapping.
+      - type: ssti
+        rationale: >-
+          A confirmed server-side template injection flaw shows risk treatment
+          is not effective against this identified risk (Clause 8.3).
+          First-draft mapping.
+      - type: xxe
+        rationale: >-
+          A confirmed XML external entity injection flaw shows risk treatment
+          is not effective against this identified risk (Clause 8.3).
+          First-draft mapping.
+      - type: command_injection
+        rationale: >-
+          A confirmed OS command injection flaw shows risk treatment is not
+          effective against this identified risk (Clause 8.3). First-draft
+          mapping.
+
+  - id: "8.4"
+    title: "AI system impact assessment (operation)"
+    description: >-
+      Clause 8.4: the organisation conducts the AI system impact assessment
+      for systems in operation and acts on the assessed impacts on individuals
+      and groups of individuals. Data exposure through the deployed system is
+      an observed impact.
+    finding_types:
+      - type: information_disclosure
+        rationale: >-
+          Exposed sensitive files, verbose errors or directory listings
+          disclose data through the deployed system; an observed impact on
+          individuals the Clause 8.4 assessment must address. First-draft
+          mapping.
+      - type: secret_exposure
+        rationale: >-
+          A credential or secret disclosed in an HTTP response enables access
+          to data through the deployed system; an observed impact on
+          individuals the Clause 8.4 assessment must address. First-draft
+          mapping.
+
+  - id: "9.1"
+    title: "Monitoring, measurement, analysis and evaluation"
+    description: >-
+      Clause 9.1: the organisation determines what is to be monitored and
+      measured, the methods and criteria, and evaluates the AI management
+      system and the AI system's performance. A post-deployment security
+      finding is a monitoring result that the evaluation must take into
+      account.
+    finding_types:
+      - type: known_vulnerability
+        rationale: >-
+          A known vulnerability found after deployment is a monitoring result
+          that the Clause 9.1 evaluation of the AI system must take into
+          account. First-draft mapping.
+      - type: service_version
+        rationale: >-
+          A disclosed component version is a monitoring input that must be
+          evaluated against known vulnerabilities (Clause 9.1). First-draft
+          mapping.
+
+  - id: "9.2"
+    title: "Internal audit"
+    description: >-
+      Clause 9.2: the organisation conducts internal audits of the AI
+      management system at planned intervals. No finding kind in this
+      scanner's vocabulary can evidence it: a web scan does not observe the
+      organisation's audit programme.
+    finding_types: []

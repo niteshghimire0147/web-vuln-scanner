@@ -403,30 +403,40 @@ coverage-ledger entry so the planner sees it.
 
 **Deterministic — no LLM import, no LLM call.** A finding is admitted only when
 an extractor locates the claimed signal in a real evidence entry of the same
-run (`evidence_ref` first, then `evidence_refs`):
+run (`evidence_ref` first, then `evidence_refs`). Since Phase 4 (4a/4b-1) each
+finding class has its own extractor: a fixed parse of the finding's own
+`evidence` text into a claim, verified against the stored entry.
 
 | Extractor | Criterion |
 |---|---|
 | `sqli` | the existing `FalsePositiveFilter.evaluate_sqli` — a DB error signature in the captured response body |
 | `xss` | the existing `FalsePositiveFilter.evaluate_xss` — the payload reflected unencoded in the captured response body |
-| `generic` | the finding's `evidence` field appears verbatim in the captured response body |
+| `header` | `GET <url> → Response missing: <H>` — `<H>` absent from a **complete** capture (`response.headers_scope == "complete"`, §I.2) of that URL; `<H>: <value>` — the stored response header contains the value |
+| `crypto` | `Target scheme: <s>`, `HTTP GET <url> → <n>`, `Pattern matched near: '<snippet>'`, `No '<H>' header found` (complete capture, anchored to the finding's `url`), `Strict-Transport-Security: <v>`, `URL: <u>` — against the captured request URL / status / body / response headers |
+| `info` | `GET <url> → HTTP <n> … content validated`, `GET <url> → HTTP <n> …` (status; robots.txt `Disallow:` list) and `GET <url> → Response contains: '<sig>'` — against the captured request URL / status / body |
+| `nmap` | `nmap: <host> <port>/<proto> open[ <product> <version> \| script <id>]` and `nmap: <host> host script <id>` — against the bounded `<nmap_host>` XML block the nmap tool records (§I.4) |
+| `subdomains` | `subdomains: <host> listed in <domain> output` — the host must lie under the claimed domain and appear as a **whole token** in the recorded discovery output line (never inside a longer name) |
+| `server_analysis` | `server: <Header>: <value>` — the stored response header still carries the value; `tech: generator=<v>` / `tech: marker=<t>` — the value appears verbatim in the captured response body |
+| `vuln_lookup` | `lookup: <cve_id> matched <version>` — the CVE id and the version (delimited, never inside a longer version) appear in the recorded lookup line; `suspected` only, never `confirmed` |
+| `generic` | the finding's `evidence` field appears verbatim in the captured response body; also the fallback when a class claim does not parse (deterministic, fail-closed) |
 
 Native and agentic findings are therefore held to the same evidence criteria.
 An LLM verdict — even a mocked "confirmed" — cannot admit an unsupported
-finding; the gate only ever returns `suspected` or `unverified`.
+finding; the gate only ever returns `suspected` or `unverified`. Findings the
+gate refuses are recorded in the run's `findings_summary` per module
+(admitted / dropped) with the drop reason, and the planner sees a bounded view
+of that (`findings_by_module`, §I.3).
 
-**Current limitation (documented, Phase 4 work).** The shipped modules put a
-human-readable proof line in `evidence` (e.g. `GET url → Response missing:
-X-Frame-Options`), which is not a verbatim body substring, so in Phase 3 only
-SQLi/XSS findings (and any finding whose evidence string literally occurs in the
-body) are admitted; header/info/crypto findings are **dropped as `unverified`
-with the reason recorded** and are not reported as agentic findings. The
-`findings_summary` of the run record holds per-module admitted/dropped counts
-and the drop reasons. Phase 4 will add per-class extractors in `agentic/` only
-(parsing the finding's `evidence` claim: "missing → verify absence", "present →
-verify presence", "contains → verify substring") — no `modules/` change is
-needed. Related: the evidence entry keeps the 512-char redacted
-`body_excerpt` (§G.1), so a signal beyond that excerpt is not admitted.
+**Set-Cookie limitation (Phase 4, 4a).** Crypto findings about cookie flags
+(`Secure` / `HttpOnly` / `SameSite`) carry a `Set-Cookie: …` evidence line.
+Because `Set-Cookie` values are **never stored** in the evidence store (§G.1),
+the gate cannot verify such a claim: the `crypto` extractor refuses it with a
+stated reason (`Set-Cookie values are never stored in the evidence store`) and
+the finding stays dropped as `unverified`. Storing cookie *flags only* (no
+value) would be a future extension — not implemented (todo: §I.1).
+
+Related: the evidence entry keeps the 512-char redacted `body_excerpt` (§G.1),
+so a signal beyond that excerpt is not admitted.
 
 ### 13.6 Evaluator (`agentic/evaluator.py`)
 
@@ -522,3 +532,538 @@ normalisation; `agenticUsage` absent from both SARIF documents.
 | `agentic/evaluator.py` | LLM-backed evaluator (`Evaluator`, `EvaluatorDecision`) |
 | `agentic/orchestrator.py` | the loop, replay adapters, `OrchestratorResult` |
 | `agentic/tests/test_*.py` | Phase 3 tests incl. the loopback end-to-end test |
+
+Phase 4 additions (4a, 4b-1, 4b-2): `agentic/tools/nmap_tool.py` — the read-only
+`nmap` tool (`NmapTool`, `SAFE_SCRIPTS`, argv list, XML parsed with
+`xml.etree`, `nmap_not_installed` / `nmap_timeout` / `nmap_failed`), tested by
+`agentic/tests/test_nmap_tool.py`; `agentic/tools/subdomain_tool.py` — the
+read-only `subdomains` tool (`SubdomainTool`, `SUBDOMAIN_LABELS`,
+`subfinder_not_installed` / `subfinder_failed` / `subdomain_cap_exceeded` /
+`dns_failed`) with `agentic/domain_scope.py` (registered-domain derivation),
+tested by `agentic/tests/test_subdomain_tool.py`. The `nmap` / `subdomains`
+rows of `agentic/classify_action.py` / `agentic/plan.py` (`TOOL_ACTION_KINDS`)
+are `read_only` and both tools are agentic-only (not in `MODULE_SPECS` /
+`ToolRegistry`, wiring lands in 4d).
+
+### 13.11 Phase 4 reconnaissance tools (4b-1 `nmap`, 4b-2 `subdomains`)
+
+**`nmap` (`agentic/tools/nmap_tool.py`).** Three read-only action kinds —
+`port_scan` (`-sT -Pn`), `version_scan` (`-sT -Pn -sV`), `safe_script`
+(`-sT -Pn --script <frozen 12-id safe list>`) — always an **argv list**, never a
+shell, against **one** host (`urlsplit(url).hostname`, validated; CIDR, ranges,
+host lists, wildcards and option-looking hosts rejected). nmap's `-oX -` XML is
+parsed with `xml.etree` and turned into `open_port` / `service_version` /
+`nmap_script` findings, each with its own bounded, redacted `<nmap_host>` XML
+capture and an `nmap: <host> <port>/<proto> open[ …]` claim the `nmap` extractor
+re-parses and matches exactly. The child is killed at the budget's per-call
+timeout (`ExecutionContext.tool_timeout`); a missing binary is
+`status="error"`, `error="nmap_not_installed"` and the run continues.
+
+**`subdomains` (`agentic/tools/subdomain_tool.py`).** One read-only action kind,
+`enumerate`, over the **registered domain** derived from the target's host
+(`agentic/domain_scope.py`). This is the one documented **scope exception**
+(§I.4): the executor re-validates `subdomains/enumerate` against the registered
+domain instead of the origin scope, so the tool may be pointed at
+`https://example.com/` when the authorised target is `https://app.example.com/`;
+`allow_hosts` / the block list still apply first. **Discovered subdomains are not
+in scope** — a later step against one is refused `out_of_scope` even though the
+host is listed in the coverage ledger. Discovery order: `subfinder -d <domain>
+-silent` (argv list) → on a missing binary the pure-Python DNS fallback over the
+frozen 20-label list (`socket.getaddrinfo`, **no HTTP**) → `subfinder_not_installed`
+only when the fallback is disabled (`agentic.subdomain_dns_fallback: false`).
+`dns_failed` means the resolver itself failed; "no such name" is a normal empty
+result. More than `agentic.subdomain_cap` (default 50) distinct hosts fails the
+call with `subdomain_cap_exceeded` and records nothing. Each discovery yields an
+`INFORMATIONAL` `subdomain_discovery` finding (`subdomains: <host> listed in
+<domain> output`), an evidence entry holding the bounded output line, and a
+coverage-ledger asset `https://<host>`.
+
+**`subdomain_cap_exceeded` — fail closed, no partial results.** The call ends
+with `status="error"`, `error="subdomain_cap_exceeded"` and nothing is recorded
+(no findings, no evidence entries, no coverage assets): a silently truncated
+discovery would misrepresent coverage. Remedy: raise `agentic.subdomain_cap` or
+narrow the target. (A `subdomain_cap_mode: "error"|"truncate"` knob is an
+optional future extension, not implemented.)
+
+**`server_analysis` (`agentic/tools/server_analysis_tool.py`, 4c).** One GET
+(`allow_redirects=False`, no extra paths, no crawling) through the run's session,
+captured by §H.4 (`complete` header capture) plus a per-finding `allowlist`
+record. Local parse of that one response: `server_banner` findings for
+`Server` / `X-Powered-By` / `X-AspNet-Version` / `Via`
+(`server: <Header>: <value>`) and `tech_fingerprint` findings for a
+`<meta name="generator">` value (`tech: generator=<value>`) or a frozen body
+marker (`tech: marker=<token>`, `TECH_MARKERS`: WordPress, Drupal, Joomla,
+ASP.NET, Django, Next.js, React). Cookie-name markers are not emitted:
+`Set-Cookie` is never stored (§G.1), so such a claim could not be verified. The
+`server_analysis` extractor checks a banner against the stored response headers
+(`_header_present`) and a tech value verbatim in the captured body; findings are
+`suspected` at most. Note: the report dedupes by the collector's existing
+`(type, normalised_url, parameter)` fingerprint, so several `tech_fingerprint`
+findings for the same URL collapse to one **in the report** — the run record's
+`findings_summary` still counts every admitted finding.
+
+**`vuln_lookup` (`agentic/tools/vuln_lookup_tool.py`, 4c).** Offline only: reads
+the operator-supplied database at `agentic.vuln_db_path`
+(`{"version": 1, "entries": [{"product", "versions": [...], "cve_id",
+"cvss_score"}]}`). Product match is case-insensitive equality, version match is
+exact string equality. Each match yields a `known_vulnerability` finding
+(`lookup: <cve_id> matched <version>`, severity banded from `cvss_score`) plus
+one evidence entry holding the lookup line; the `vuln_lookup` extractor requires
+the CVE id and the version (delimited) in that line, so a match stays
+`suspected` — never `confirmed` (a version may be backported-patched). The tool
+**makes no outbound request of any kind**: it imports no network library and
+never touches the run's session (tests assert zero `responses` calls and use a
+spy session). An unset path, missing file, unreadable JSON or malformed database
+gives `status="error"`, `error="vuln_db_not_configured"` and the run continues.
+
+**Bounded payload generation (`agentic/tools/awptf_scan_tool.py`, §I.5, 4c).**
+A step's `inputs["payloads"]` (at most 5 strings, ≤ 120 printable characters, one
+line each) is accepted **only** for `sqli` / `xss` with `action_kind:
+"get_inject"`; a fixed exploit-class denylist (`PAYLOAD_DENY`: `into outfile`,
+`into dumpfile`, `load_file`, `xp_cmdshell`, `drop table`, `truncate table`,
+`delete from`, `insert into`, `grant `, `shutdown`, `--os-shell`, `webshell`,
+`web shell`) rejects anything else with `ValueError` (the step is refused, nothing
+is sent). The wrapper passes the list to the module as `custom_payloads` — the
+parameter the native `-w` path already feeds — and calls the module's own
+`scan_url_params` on up to 20 distinct query parameters of the step URL
+(`MAX_URL_PARAMS`, no crawling); **`modules/` is unchanged**. `classify_action`
+still governs: `get_inject` is `read_only`, `post_form` is `state_changing`
+(approval gate), admin paths `deny`; the executor re-classifies every step.
+
+**Profile keys added in 4c (`agentic/profile.py`, `config.yaml`).**
+`vuln_db_path` (string or null, default null), `subdomain_cap` (int 1..10000,
+default 50), `subdomain_dns_fallback` (bool, default true). Additive and
+data-only; unknown keys still fail validation. `nmap_path` / `subfinder_path`
+arrive with the 4d wiring.
+
+**Planner prompt (4c).** The system prompt now also states that a step refused
+as `out_of_scope` means the host is not in the operator's authorised scope and
+must not be retried — the operator widens scope via the profile.
+
+### 13.12 Phase 4 wiring, e2e and the byte-identical check (4d)
+
+**Registry (agentic-only).** `agentic/tool_registry.py` exposes
+`PHASE4_TOOLS = ("nmap", "subdomains", "server_analysis", "vuln_lookup")` and
+`ToolRegistry(enabled, agentic_tools=True, tool_options=…)`; `build_phase4_tool`
+turns the profile options into the tool instances. The four names are accepted
+**only** when the registry is built for an agentic run, and only when named in
+the run's enabled module set: with `--agentic` off they are unknown names,
+never registered, never catalogued, and the native scan is unchanged.
+
+**CLI.** `--modules` accepts the four Phase 4 tool names **only with
+`--agentic` on** (`_resolve_module_list`); without it the valid set is exactly
+`ALL_MODULES` (unchanged error message and exit code 2). `--modules all` still
+means the enabled **native** modules — enabling a Phase 4 tool always means
+naming it, e.g.
+`--agentic --modules headers,server_analysis,vuln_lookup,nmap,subdomains`.
+The catalogue the planner sees is the run's registry, so the Phase 4 entries
+appear only in agentic runs that enabled them.
+
+**Config keys (4d).** `nmap_path`, `subfinder_path`, `vuln_db_path`,
+`subdomain_cap` (1..10000, default 50), `subdomain_dns_fallback` (bool, default
+true) — parsed by `agentic/profile.py` from the `agentic:` block of
+`config.yaml` (placeholders there) or a `--agentic-profile` file, precedence
+CLI > `--agentic-profile` > `config.yaml` `agentic:` > schema defaults. An
+invalid value (wrong type, empty path, out-of-range cap) raises `ProfileError`
+→ **exit 2 at run start**, before any scan or target request.
+`_agentic_registry(args)` passes the effective profile's options into the
+registry.
+
+**Loopback e2e (4d).**
+`agentic/tests/test_agentic_e2e.py::test_phase4_tools_end_to_end_and_a_discovered_subdomain_stays_out_of_scope`
+runs the real CLI (`--agentic --modules headers,server_analysis,vuln_lookup,nmap,subdomains`)
+against a deterministic 127.0.0.1 target and a mock OpenAI-compatible endpoint
+with five planned steps: `server_analysis:get`, `vuln_lookup:lookup`,
+`nmap:port_scan` (a stand-in executable printing canned XML),
+`subdomains:enumerate` (a stand-in `subfinder` printing `api.example.test`),
+then `headers:get` on `https://api.example.test/` — which is **refused**
+(`status="skipped"`, `reason="out_of_scope"`) even though the host is in the
+coverage ledger. It asserts: 7 findings admitted, all `suspected`, each with an
+`evidence_ref` and the per-class extractor reason; `agentic_usage` populated;
+run record, `state.json` and the coverage ledger written; and that
+`--agentic-replay` reproduces the run with no provider call, no target request
+and no rewritten record.
+
+**Byte-identical check (`--agentic` off).** Baseline is a real detached
+checkout of the Phase 3 tag:
+`git worktree add --detach <tmp>/baseline v2.1.3-agentic-phase3` (not a
+reverse-patched copy). Both trees run the same argv against the same fixed
+loopback target:
+`--url http://127.0.0.1:<port>/ --modules headers,info,crypto --threads 1 --delay 0 --json --sarif -o <out>`.
+Zeroing only wall-clock fields — `timestamp`, `generated_at`,
+`findings[].timestamp`, `summary.module_stats.*.seconds`,
+`network.connection_health.hosts.*.avg_latency_seconds|max_latency_seconds|latencies`
+and the SARIF `runs[].invocations[].endTimeUtc` — the two JSON reports and the
+two SARIF documents are identical: **12 raw JSON leaves and 1 raw SARIF leaf
+differ (all wall-clock), 0 after normalisation**, 6 findings each, and
+`agenticUsage` is absent from both SARIF documents.
+
+### 13.13 Phase 5 — compliance layer (Layer 3; `compliance/`)
+
+**What it is.** A deterministic mapping of a run's findings onto the controls
+of a versioned, data-only catalog — no LLM, no network, no inference —
+plus the additive `compliance` block in the reports. Design authority:
+`docs/AGENTIC_DESIGN.md` §J; operator guide: `docs/COMPLIANCE.md`. It does
+**not** require `--agentic` and is **off by default** (no `--compliance` → no
+change to any report; byte-identical to `v2.1.3-agentic-phase4`).
+
+**CLI and config.**
+
+| flag / key | meaning |
+|---|---|
+| `--compliance <names\|all>` | frameworks to map: comma-separated names, or `all` = every loaded framework (built-ins in order, then operator catalogs sorted by slug) |
+| `--compliance-catalog <path>` | repeatable; loads an operator catalog (replaces the `config.yaml` list; a catalog replaces one with the same `framework` slug whole) |
+| `config.yaml` `compliance.catalog_paths: []` | operator catalogs loaded after the built-ins |
+
+Run-start validation (exit 2, before any target request): malformed catalog,
+unknown framework name, empty name list, or `all` with no catalog loaded
+(`no compliance catalogs loaded; supply --compliance-catalog or use built-in
+catalogs (available from Phase 5c)`). `--fail-on` is unchanged; compliance
+does not change the exit code of a scan.
+
+**Built-in catalogs** (`compliance/catalogs/*.yaml`, all `version:
+"0.1-proposed"` — a first-draft engineering mapping, **not reviewed by
+counsel**, "not legal advice" in the disclaimer, legal review required before
+commercial release):
+
+| `--compliance` name | effective_date | source | mapped controls |
+|---|---|---|---|
+| `eu_ai_act` | 2024-08-01 (entry into force) | Regulation (EU) 2024/1689 | `Art.9` (open_port, known_vulnerability), `Art.15` (13 kinds); Art.10/11/12/14/17 listed but unobservable by a web scan |
+| `nist_ai_rmf` | 2023-01-26 | NIST AI RMF 1.0 (NIST AI 100-1) | `GV.6`, `ME.2`, `ME.3`, `MG.1.3`; `MP.4` unobservable |
+| `iso_42001` | 2023-12-01 | ISO/IEC 42001:2023 | `8.3`, `8.4`, `9.1`; `6.1.2`, `6.1.4`, `9.2` unobservable |
+
+EU AI Act rationales state when the obligation becomes enforceable
+(2026-08-02 Annex III high-risk / 2027-08-02 Annex I).
+
+**Reports.** JSON top-level `compliance` (absent when off), SARIF
+`runs[0].properties.compliance` + `properties.compliance_catalog`, HTML and
+Markdown "Compliance Mapping" sections; `compliance_refs` on each finding
+(additive, only when on). `status: "no_finding"` means *no finding was raised
+during this scan* — never "compliant"; unmapped findings appear in
+`findings_without_control` with `control_id: null` + a "no direct obligation"
+rationale; native-only runs carry an `evidence_note` because no evidence ids
+were captured. Block: no timestamps, bounded, deterministic.
+
+**Tests.** `compliance/tests/` (data model, kind vocabulary, catalog
+parse/validate, engine, report block, built-in catalog content),
+`tests/test_compliance_cli.py`, `tests/test_compliance_reporter.py`,
+`tests/test_compliance_e2e.py` (`--compliance all` with and without
+`--agentic`), `tests/test_compliance_byte_identical.py`.
+
+**Byte-identical check (`--compliance` off).** Re-run after 5c against a real
+`git worktree add --detach <tmp>/baseline v2.1.3-agentic-phase4` (`abc4e02`)
+checkout, same argv and fixed loopback target as §13.12; differing fields are
+enumerated first: JSON 13 wall-clock leaves + SARIF `endTimeUtc` + one
+generated-timestamp line in HTML and in Markdown → **0 non-timing diffs**;
+`compliance`, `compliance_refs` and `agenticUsage` absent from both trees.
+
+### 13.14 Phase 6 — the read-only `browser` tool (Playwright; SPA coverage)
+
+**What it is.** `browser:render` loads one in-scope URL in headless Chromium and
+inspects the **rendered** page — the gap a requests-based crawler cannot close:
+JS-rendered HTML, client-side forms, DOM-XSS source→sink signals, secrets in
+inline scripts and same-origin bundles, and the page's own network attempts.
+Design authority: `docs/AGENTIC_DESIGN.md` §K. The tool is **read-only by
+construction**: `side_effect = "read_only"`, `estimated_cost {"requests": 1,
+"tokens": 0}`, one page load per call, and admin-path URLs stay `deny` before
+the tool ever runs. **Nothing is clicked, typed, submitted or evaluated by the
+tool**: no form submission, no login attempt, no `page.evaluate`, no clicking —
+so stored-XSS, interaction and authenticated-workflow testing are **out of
+scope** (§K.0), not deferred promises.
+
+**Enable it.** `--agentic --modules browser`. The name is agentic-only: with
+`--agentic` off it is the existing `Unknown modules: ['browser']` error (exit
+2), and `--modules all` still means the enabled **native** modules. In the plan
+the tool appears as `browser:render`; the planner sees it only in agentic runs
+that enabled it.
+
+**Install Playwright (optional dependency, §K.5).** `playwright` is **not** in
+`requirements.txt`. When the import fails the tool returns `status="error",
+error="browser_not_installed"`, the run continues and the coverage row is
+`status="error"`:
+
+```
+pip install playwright
+playwright install chromium
+```
+
+The Phase 6 tests that need a real browser skip cleanly when Playwright or its
+Chromium build is absent; the not-installed path is tested by forcing the
+import to fail.
+
+**Profile keys (§K.6).** `agentic:` block of `config.yaml` or a
+`--agentic-profile` file (precedence CLI > `--agentic-profile` > `config.yaml` >
+defaults; an invalid value is `ProfileError` → exit 2 before any request):
+
+| key | range / default | meaning |
+|---|---|---|
+| `browser_timeout` | 1..600, default 60 | the tool's single per-call hard cap (one deadline) |
+| `browser_page_timeout` | 1..300, default 30 | `page.goto` timeout → `page_load_timeout` |
+| `browser_networkidle_timeout` | 1..120, default 15 | `networkidle` wait bound; expiry is *not* an error |
+| `browser_js_bundle_cap` | 1024..16777216, default 1048576 | bytes scanned per same-origin JS bundle |
+| `browser_network_cap` | 1..1000, default 100 | requests recorded by the route handler (scope enforcement is never capped) |
+
+`browser_timeout` is **one deadline**, fixed at call start, covering the
+pre-flight, the launch, the navigation, the networkidle wait and the
+extraction: every Playwright timeout shrinks to `min(its own bound, time left)`.
+Expiry before or during the render is `browser_timeout`; expiry during
+extraction stops further bundle downloads and keeps the findings already
+collected. The effective bound is `min(browser_timeout,
+tool_timeout_seconds)` — the executor's `run_tool_call` wrapper (§E).
+
+**Error codes and refusals.**
+
+| outcome | `error` | `meta` |
+|---|---|---|
+| `status="error"` | `browser_not_installed` | `code="browser_not_installed"` |
+| `status="error"` | `browser_timeout` | `code="browser_timeout"` (the deadline) |
+| `status="error"` | `page_load_timeout` | `code="page_load_timeout"` (`page.goto`) |
+| `status="error"` | `"<ExceptionType>: <message>"` | `code="browser_failed"` |
+| `status="skipped"` | `host blocked` / `host not allowed: <url>` / `target out of scope: <url>` / `host paused` | `reason` ∈ `host_blocked` / `host_not_allowed` / `out_of_scope` / `host_paused` |
+
+Every refusal is decided **before** any request or browser launch (a paused
+host is caught by the pre-flight `GET` on the guarded session — no browser is
+launched). `status="error"` never stops the run (§G.3). A pre-flight 4xx/5xx
+still launches Chromium — a 404 page can be a JS app; only a transport
+exception is `browser_failed`.
+
+**Scope is enforced before every browser request.** `page.route("**/*", …)` is
+registered **before** `page.goto`: every request the page attempts — the
+navigation, redirect hops, subresources, XHR/fetch, beacons — is checked
+(block → allow → scope, plus the rate-limiter pause state) **before it is
+sent**. Out of scope → `route.abort()` + an informational
+`browser_out_of_scope_request` finding; paused host → `route.abort()` +
+`browser_host_paused`; otherwise `route.continue_()`. The browser never
+receives an out-of-scope response, so the landed URL is in scope by
+construction. Inline `data:`/`blob:`/`about:` URLs carry no network egress and
+are allowed. The run's `--cookie` jar is seeded into the browser context so an
+authenticated SPA renders; cookie **names** are captured, cookie values are
+never logged or recorded.
+
+**WebSocket scope enforcement (§K.7 amendment B).** `page.route` covers
+HTTP/HTTPS only, so `context.on("websocket", …)` checks every WebSocket the page
+creates (block → allow → scope; a `ws://` URL is checked as its `http://`
+origin, `wss://` as `https://`) and closes an out-of-scope socket immediately
+(`ws.close()`) — the handler runs on WebSocket creation, before any frames are
+sent — recording an informational `browser_out_of_scope_websocket` finding. An
+in-scope socket is left open; WebSocket **frames are never inspected** in
+Phase 6. Playwright offers no pre-connect hook for WebSockets (unlike
+`page.route` for HTTP), so the upgrade request may leave before the close.
+
+**Findings (`module="browser"`) and the gate.** Every finding is
+evidence-bound and admitted by the deterministic `browser` gate class — the
+claim line is parsed, then verified against the recorded capture; a failed
+check drops the finding (§K.3):
+
+| type | severity | claim line | gate verification |
+|---|---|---|---|
+| `browser_secret_in_js` | HIGH (CWE-798) | `browser: secret <type> in <script url> [REDACTED]` | entry URL matches; `<type>` ∈ the frozen 7; the redacted context (marker present) verbatim in the captured excerpt → **`suspected` only** |
+| `browser_dom_xss_signal` | MEDIUM (CWE-79) | `browser: dom-xss <pattern_id> in <page url>` | frozen pattern id (5 sinks × 4 sources); matched snippet verbatim in the rendered-HTML excerpt |
+| `browser_third_party_script` | INFO | `browser: third-party script <script url> on <page url>` | off-origin; the `<script src>` reference verbatim in the page excerpt resolves to the claimed URL. **Reported from the HTML, never fetched** |
+| `browser_form_discovered` | INFO | `browser: form <method> <action> on <page url>` | form snippet verbatim in the rendered HTML and re-parsed to the claimed method/action; field **names** only |
+| `browser_out_of_scope_request` | INFO | `browser: out-of-scope request <url> from <page url>` | recorded block line carries the URL and the page URL verbatim |
+| `browser_host_paused` | INFO | `browser: host paused <host> from <page url>` | recorded pause line carries the host and the page URL verbatim |
+| `browser_out_of_scope_websocket` | INFO | `browser: out-of-scope websocket <url> from <page url>` | recorded close line carries the URL (its host) and the page URL verbatim |
+
+INFO findings are normalised to `INFORMATIONAL` by the collector; under
+`--compliance` the browser kinds resolve to kind `other` → `control_id: null`
++ `findings_without_control`. Evidence per finding: the redacted context
+(secrets), the rendered-HTML window (DOM-XSS / form / third-party) or the
+recorded block line (operational records); the pre-flight and bundle downloads
+ride the §H.4 traffic capture. Cookie names and console errors (bounded,
+200-char clip) are in `meta`.
+
+**Secret-in-JS handling (§K.4 summary).** The secret **value is never stored**:
+the finding carries a redacted context string in which every secret value in
+the surrounding line is replaced by `[REDACTED]` (then run through the store's
+own redact rules and clipped to 200 chars). The gate verifies (a) the entry's
+request URL, (b) the `secret_type` against the frozen set, (c) that the
+redacted context — marker included — appears verbatim in the captured script
+excerpt. All three pass → admitted at **`suspected`** with the reason "…the
+secret value is not stored (§G.1) and cannot be independently confirmed from
+redacted evidence — inspect the bundle yourself". A secret-in-JS finding can
+**never** be `confirmed`: no `core/verification.py` criterion can promote it
+and a mocked LLM "confirmed" verdict cannot change the hint. Inline `<script>`
+blocks and same-origin bundles are both scanned; cross-origin `<script src>`
+references are reported but never downloaded.
+
+**CDN scope limitation (§K.7 amendment A).** SPAs that load JavaScript from a
+CDN: the route handler aborts out-of-scope subresources by design. To render
+such pages the operator must add the CDN hostnames to `agentic.allow_hosts`
+(or `authorization.scope`). Without that the page loads, but CDN-hosted
+frameworks will not execute and the rendered DOM will be empty. This is
+deliberate — the tool does not follow an app's dependencies into arbitrary
+third-party origins without operator authorisation — and the
+`browser_third_party_script` finding surfaces which CDN was blocked.
+
+**Read-only vs out of scope (what the tool will not do).** No form submission,
+no clicking, no typing, no credential entry, no `page.evaluate` of the tool's
+own, no stored-XSS / interaction testing, no screenshots, no WebSocket frame
+inspection, no response bodies beyond the bounded excerpts (400-char evidence
+windows, 512-char store cap), cookie names only, bounded secret scanning
+(20 hits per call, 25 bundles, 1 MiB per bundle). A heuristic caveat: the form
+scan is a regex over the rendered HTML, so a `<form …>` literal inside an
+inline script's text can be reported in addition to the real DOM form — both
+are INFO and `suspected` only.
+
+**Run with it.** `--agentic --modules browser` on a JS-rendered page: the
+planner schedules `browser:render`, the gate admits the findings as
+`suspected`, they reach the run record, the JSON report and the coverage
+ledger (`module="browser"`, `action_kind="render"`), `agentic_usage` is
+populated, and `--agentic-replay` reproduces the run with no provider call and
+no target request.
+
+**Tests.** `agentic/tests/test_browser_tool.py` (pure extractors, validation,
+every refusal and error code, the route/websocket/console handlers, the
+deadline, the gate for all seven types incl. fabricated/tampered claims, the
+registry / profile / CLI wiring, and four real-Chromium tests that skip
+without Playwright); the loopback e2e
+`agentic/tests/test_agentic_e2e.py::test_phase6_browser_render_end_to_end_on_loopback`;
+`tests/test_browser_byte_identical.py`.
+
+**Byte-identical check (`--agentic` off, `--compliance` off).** Baseline is a
+real detached checkout of the Phase 5 tag:
+`git worktree add --detach <tmp>/baseline v2.1.3-agentic-phase5` (`caccbde`),
+same argv and the same fixed loopback target as §13.12
+(`--modules headers,info,crypto --threads 1 --delay 0 --json --sarif --markdown`).
+Differing fields are enumerated first; zeroing only wall-clock fields — JSON
+`timestamp` / `generated_at` / `summary.module_stats.*.seconds` / the
+connection latencies and SARIF `runs[0].invocations[0].endTimeUtc`, plus the one
+generated-timestamp line in HTML and in Markdown — the four reports are
+identical: **0 non-timing diffs**, and `agenticUsage`, `compliance` and every
+`browser_*` finding/module marker are absent from both trees. With `--agentic`
+off no browser code is imported or run and `--modules browser` is the existing
+"Unknown modules" error.
+
+### 13.15 Phase 8 — detection coverage expansion (LFI / SSTI / XXE / CMDi)
+
+**What it is.** A native-detection release (design authority
+`docs/AGENTIC_DESIGN.md` §L): four new `ScannerBase` modules, the three
+payload files that had shipped unused since 2.1.0 wired up, four new finding
+kinds and their additive catalog mappings. **No architecture change** — the
+Layer 2 wrapper, the §0.6 gate, the compliance layer and every report schema
+are reused; `core/` and `reporter/` are untouched and nothing runs with
+`--agentic off` unless the new module is selected.
+
+| module | OWASP | CWE | detection | gate claim (`evidence`) |
+|---|---|---|---|---|
+| `lfi` | A01:2021 | CWE-22 | traversal payload in a URL parameter / GET form → frozen file-content **marker pair** (`passwd`, `win_ini`, `environ`, `systemd`: signature **and** a confirm string) | `lfi: <url> param <param> file <file_id> marker <signature>` |
+| `ssti` | A03:2021 | CWE-1336 | arithmetic probe (`{{7*7}}` → `49`) **and** a cross-check with a different product (`{{7*6}}` → `42`) | `ssti: <url> param <param> expr <expr> result <result>` |
+| `xxe` | A05:2021 | CWE-611 | XML document with an external entity (`<!ENTITY … SYSTEM`) in an **XML-suggestive** URL parameter / GET form → the same marker pair in an XML-ish response | `xxe: <url> param <param> file <file_id> marker <signature>` |
+| `cmdi` | A03:2021 | CWE-78 | `id` output (`uid=<digits>(` **and** `gid=`/`groups=`) **or** a timing probe (baseline → payload → repeat → fast control) | `cmdi: <url> param <param> marker <uid=\|gid=\|groups=>` · `cmdi: <url> param <param> time <payload> delay <seconds>` |
+
+**Limitations, stated up front (§L.0, §L.1.3).** GET-only: no POST body is
+ever submitted from the new modules (`post_form` policy rows are
+`state_changing` and are never executed). XXE is **query-parameter XML only** —
+POST-body XXE, SVG-upload XXE and out-of-band (OAST) XXE are deferred to a
+phase that supports POST flows. SSTI is reflection/arithmetic only
+(time-based SSTI deferred). No DoS payloads, no OAST callbacks, no
+billion-laughs. `cmdi` timings are `suspected` only (a delay is evidence, not
+proof). Payload bounds: `lfi`/`ssti` ≤ 25 payloads per parameter, `xxe` ≤ 5
+payloads per XML-suggestive candidate and ≤ 5 candidates per endpoint,
+`cmdi` ≤ 25 output probes + ≤ 3 timing probes per parameter; one finding per
+(url, parameter).
+
+**Enable it.** `--modules lfi,ssti,xxe,cmdi` (or `--modules all` — the four are
+`true` in `config.yaml`'s `modules:` block). In an agentic run the tools appear
+as `lfi:get_inject` / `ssti:get_inject` / `xxe:get_inject` / `cmdi:get_inject`
+(read-only) and `*:post_form` (state-changing, refused by the approval gate in
+a non-interactive run). `PAYLOAD_MODULES` is **not** extended: a step never
+carries payloads for these modules — they always use their built-in list
+(`resolve_payloads(w, "<module>")` or the module's seed list). `lfi`, `ssti`
+and `xxe` need the crawler (`needs_crawl`); `cmdi` does **not** — its phase-3
+job scans the target URL's own query parameters first (`scan()`), then the
+crawler output if another selected module crawled.
+
+**One detection per module** is asserted end to end against a real loopback
+server (`agentic/tests/test_phase8_e2e.py`): LFI markers on a traversal
+payload, `{{7*7}}`/`{{7*6}}` evaluated by the server, an external-entity
+document answered with `/etc/passwd`, `id` output for `;id`, and a **timing**
+detection against a server that answers 0.4 s late (`TIME_THRESHOLD`
+monkeypatched to 0.3) — each finding admitted by the §0.6 gate at `suspected`
+with its `evidence_ref`, and a benign endpoint producing nothing for any of
+the four.
+
+**Payload files extended (batch 8c, §L.2).** A small helper
+`utils/payload_loader.py::load_payload_lines(name, cap=200)` returns the
+non-comment, non-blank, de-duplicated lines of `data/<name>.txt` (missing file
+→ `[]`, never raises). Three existing modules **append** it to their hardcoded
+list — the hardcoded list stays authoritative and keeps its order:
+
+| module | data file | effect | existing FP guards kept |
+|---|---|---|---|
+| `bac` | `data/bac.txt` | +6 forced-browsing paths (`/admin/users`, `/admin/config`, `/admin/settings`, `/admin/panel`, `/manage`, `/control`), dedupe, cap 200 | query-only rows (`?id=1`, …) are **skipped** — they are parameter probes, not paths, and would turn the site root into a finding |
+| `auth` | `data/auth.txt` | `user:pass` rows appended to `DEFAULT_CREDENTIALS` (split on the first `:`; `admin:` keeps `""`; non-pair rows skipped; dedupe; file cap 50) → 17 merged pairs; attempts per login URL bounded at `MAX_CREDENTIAL_TESTS = 20` (was a hard `[:8]`) | stop-on-first-success, invalid-user comparison and the log-in control unchanged |
+| `info` | `data/paths.txt` | added as `(path, "Path from data/paths.txt", "MEDIUM")`, dedupe, cap 200 | `/robots.txt` and `/sitemap.xml` rows are **skipped** (`EXTRA_PATH_EXCLUSIONS`) — the module deliberately never treats them as sensitive files; the baseline fingerprint and content validators still decide a 200 |
+
+**Probe counts change by design (8c ruling).** A scan that selects these
+modules issues more requests (`info` +18, `bac` +6, `auth` up to 12 more login
+attempts), so the report's `connection_health` request/success counts move with
+them. `info` is therefore **no longer part of the byte-identical argv** — the
+historical guards (`tests/test_browser_byte_identical.py`,
+`tests/test_compliance_byte_identical.py`) and the Phase 8 check use
+`--modules headers,crypto`, the modules Phase 8 does not touch.
+
+**Finding kinds and catalogs (§L.3, §J.3, §J.6).** `FINDING_KINDS` gains `lfi`,
+`ssti`, `xxe`, `command_injection` (21 kinds, **20 mappable**);
+`_MODULE_KINDS` adds `lfi`/`ssti`/`xxe`/`cmdi → command_injection`; the four
+finding `type` strings and title phrases are added to `_TYPE_KINDS` /
+`_TITLE_KEYWORDS` for module-less findings. The three built-in catalogs gain
+the four kinds on their "exploitable kinds" controls only — EU AI Act
+**Art.15** (13 → 17), NIST **ME.2** (13 → 17) and **MG.1.3** (10 → 14), ISO
+**8.3** (10 → 14) — as an additive extension that keeps
+`version: "0.1-proposed"` (operator ruling C4; legal review is what moves a
+catalog to 1.0). Art.15 reports `status="finding"` for a scan that produced any
+of the four; every `ComplianceRef` still either names a real control with its
+catalog rationale or is `control_id: None` with the "no direct obligation"
+rationale — no fabricated mappings.
+
+**Gate extractors (§L.5).** `agentic/anti_hallucination.py` gains the classes
+`lfi`, `ssti`, `xxe` and `command_injection` (module tags `lfi → lfi`,
+`ssti → ssti`, `xxe → xxe`, `cmdi → command_injection`). Each is a fixed parse
+of the finding's `evidence` claim line, verified against the stored evidence
+entry: the frozen file-marker table (lfi/xxe, plus `<!ENTITY … SYSTEM` in the
+xxe payload), the re-derived arithmetic result (ssti), the frozen
+`OUTPUT_MARKERS` of the CMDi module (`uid=` / `gid=` / `groups=`, never part of
+the payload), and the shared **time-based rule** — the finding's
+`measured_delay_seconds` / `delay_threshold_seconds` floats (a `bool` is not a
+number), the payload present in the recorded `request.body_excerpt`, no
+reflection → `suspected`, with the reason stating that the delay was measured by
+the module and is **not re-measured** by the gate. A claim that does not parse
+falls back to the generic verbatim-in-body rule; a mocked "confirmed" verdict
+cannot admit an unsupported finding; the AST import test stays green; hints are
+`suspected` / `unverified` only.
+
+**Agentic wiring (§L.4).** `classify_action`: `(lfi|ssti|xxe|cmdi, get_inject)`
+= `read_only`, `(…, post_form)` = `state_changing`; `TOOL_ACTION_KINDS` and the
+tool descriptions carry the four tools (description says the payloads are
+built-in); `MODULE_SPECS` gains four entries with the conservative
+`side_effect = "state_changing"`; the wrapper now also tags
+`finding.setdefault("module", self.name)` so every agentic finding is routed by
+module tag.
+
+**Byte-identical result (8d).** Baseline is a real detached checkout of tag
+`v2.1.3-agentic-phase6` (`9301b17`):
+`git worktree add --detach <tmp>/baseline v2.1.3-agentic-phase6`, same fixed
+loopback target and argv
+`--modules headers,crypto --threads 1 --delay 0 --json --sarif --markdown`
+(`--agentic` and `--compliance` are off by default — neither flag is passed).
+Differing fields are enumerated first, then only wall-clock fields are
+zeroed — JSON `timestamp`, `generated_at`, `findings[].timestamp`,
+`summary.module_stats.*.seconds` and the two connection-latency fields (13
+leaves), SARIF `runs[0].invocations[0].endTimeUtc`, and the single generated
+line in HTML and in Markdown — and the four reports are identical: **0
+non-timing diffs**. Both runs produce the same seven `headers`/`crypto`
+findings, `agentic_usage`, `agentic_delta` and `compliance` are absent from
+both, and no `lfi`/`ssti`/`xxe`/`cmdi` module or finding-type marker appears in
+either tree's reports. The check is `tests/test_phase8_byte_identical.py`.
+
+**Tests.** `tests/test_{lfi,ssti,xxe,cmdi}_scanner.py` (84 unit tests, mocked
+HTTP; the six CMDi timing tests run against a delayed loopback server),
+`agentic/tests/test_anti_hallucination_phase8.py` and `..._phase8b.py` (44 gate
+tests), `agentic/tests/test_phase8_wiring.py` and `..._phase8b_wiring.py` (26
+wiring/e2e tests), `agentic/tests/test_phase8_e2e.py` (6 loopback e2e),
+`tests/test_payload_extensions.py` (16),
+`compliance/tests/test_phase8_compliance.py` (24),
+`tests/test_phase8_byte_identical.py` (7). Full suite at the 8d STOP:
+**1800 tests, 0 failures, 5 skipped**; `flake8 . --select=E9,F63,F7,F82` clean.

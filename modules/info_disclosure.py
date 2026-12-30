@@ -6,8 +6,11 @@ Checks for exposed sensitive files, debug endpoints, and verbose error messages.
 import hashlib
 import re
 import secrets
+from typing import List, Tuple
+
 import requests
 from .scanner_base import ScannerBase
+from utils.payload_loader import load_payload_lines
 
 
 # Sensitive paths to probe
@@ -46,6 +49,40 @@ SENSITIVE_PATHS = [
     ("/actuator/env", "Spring Boot environment exposure", "CRITICAL"),
     ("/actuator/health", "Spring Boot health endpoint", "INFORMATIONAL"),
 ]
+
+# ── Extra paths from data/paths.txt (Phase 8, §L.2) ──────────────────────────
+# Append-only extension: SENSITIVE_PATHS above stays authoritative; the data
+# file's paths are appended as MEDIUM entries (de-duplicated against it, capped).
+# The existing baseline fingerprint and content validators still decide whether
+# a 200 response is a real exposure.
+EXTRA_PATHS_FILE = "paths"
+MAX_EXTRA_PATHS = 200
+EXTRA_PATH_DESCRIPTION = "Path from data/paths.txt"
+EXTRA_PATH_SEVERITY = "MEDIUM"
+
+#: Paths the module deliberately never treats as "sensitive files" — the
+#: existing false-positive guards of ``SENSITIVE_PATHS`` (§L.2): robots.txt is
+#: public and examined by ``_check_robots``; sitemap.xml is a public index;
+#: /.well-known/security.txt is a public contact file (RFC 9116), published on
+#: purpose and not an exposure. A data-file row for one of them is skipped, so
+#: the extension cannot reintroduce a finding the hardcoded list rejects by design.
+EXTRA_PATH_EXCLUSIONS = frozenset({"/robots.txt", "/sitemap.xml", "/.well-known/security.txt"})
+
+
+def sensitive_paths() -> List[Tuple[str, str, str]]:
+    """``SENSITIVE_PATHS`` plus the non-duplicate ``data/paths.txt`` entries (§L.2).
+
+    A missing or empty data file leaves the hardcoded list unchanged; entries
+    the module deliberately excludes (``EXTRA_PATH_EXCLUSIONS``) are skipped.
+    """
+    entries: List[Tuple[str, str, str]] = list(SENSITIVE_PATHS)
+    seen = {path for path, _description, _severity in entries}
+    for line in load_payload_lines(EXTRA_PATHS_FILE, cap=MAX_EXTRA_PATHS):
+        if line in seen or line in EXTRA_PATH_EXCLUSIONS:
+            continue
+        seen.add(line)
+        entries.append((line, EXTRA_PATH_DESCRIPTION, EXTRA_PATH_SEVERITY))
+    return entries
 
 
 _CONTENT_VALIDATORS = {
@@ -116,7 +153,7 @@ class InfoDisclosureScanner(ScannerBase):
         baseline_hash, baseline_size = self._baseline_fingerprint()
         self._log(f"Baseline fingerprint: {baseline_hash[:12]}… ({baseline_size} bytes)")
 
-        for path, description, severity in SENSITIVE_PATHS:
+        for path, description, severity in sensitive_paths():
             url = self.target + path
             try:
                 resp = self.session.get(url, timeout=self.timeout, allow_redirects=False)

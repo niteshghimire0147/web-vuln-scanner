@@ -15,6 +15,7 @@ from urllib.parse import urlparse, urlencode, parse_qs, quote, urljoin
 
 import requests
 from .scanner_base import ScannerBase
+from utils.payload_loader import load_payload_lines
 
 
 def _body_hash(text: str) -> str:
@@ -65,6 +66,31 @@ class BrokenAccessControlScanner(ScannerBase):
         "/debug", "/trace", "/heap-dump",
         "/.htaccess", "/.htpasswd",
     ]
+
+    # ── Extra paths from data/bac.txt (Phase 8, §L.2) ─────────────────────
+    # Append-only extension: the hardcoded ADMIN_PATHS above stays
+    # authoritative; these entries are de-duplicated against it and capped.
+    EXTRA_PATHS_FILE = "bac"
+    MAX_EXTRA_PATHS = 200
+
+    @classmethod
+    def admin_paths(cls) -> List[str]:
+        """``ADMIN_PATHS`` plus the non-duplicate ``data/bac.txt`` entries (§L.2).
+
+        A missing or empty data file leaves the hardcoded list unchanged. A
+        data-file row that is a query-only probe (starts with ``?``, e.g.
+        ``?id=1``) is not a forced-browsing path and is skipped: probing it
+        would request the site root and turn the home page into a finding
+        (existing false-positive guard preserved).
+        """
+        paths: List[str] = list(cls.ADMIN_PATHS)
+        seen = set(paths)
+        for line in load_payload_lines(cls.EXTRA_PATHS_FILE, cap=cls.MAX_EXTRA_PATHS):
+            if line.startswith("?") or line in seen:
+                continue
+            seen.add(line)
+            paths.append(line)
+        return paths
 
     # ── Path Traversal Payloads (read-only, purely detection) ─────────────
     PATH_TRAVERSAL_PAYLOADS = [
@@ -177,7 +203,7 @@ class BrokenAccessControlScanner(ScannerBase):
         baseline_hash, baseline_size = self._baseline_fingerprint()
         verb_tests = 0
 
-        for path in self.ADMIN_PATHS:
+        for path in self.admin_paths():
             url = urljoin(self.target.rstrip("/") + "/", path.lstrip("/"))
             try:
                 resp = self.session.get(url, timeout=self.timeout,

@@ -31,6 +31,10 @@ from modules.crawler                import WebCrawler
 from modules.header_auditor         import HeaderAuditor
 from modules.sql_injection          import SQLiScanner
 from modules.xss_scanner            import XSSScanner
+from modules.lfi_scanner            import LfiScanner
+from modules.ssti_scanner           import SstiScanner
+from modules.xxe_scanner            import XxeScanner
+from modules.cmdi_scanner           import CmdiScanner
 from modules.info_disclosure        import InfoDisclosureScanner
 from modules.false_positive_filter  import FalsePositiveFilter
 from modules.broken_access_control  import BrokenAccessControlScanner
@@ -53,6 +57,8 @@ from core.rate_limit_manager import RateLimitConfig, RateLimitManager, guard_ses
 from core.network_monitor    import NetworkMonitor
 from modules.rate_limit_detector import RateLimitDetector
 from ingest                 import import_reports, ReportIngestError
+from compliance.catalog     import CatalogError, load_catalogs
+from compliance.engine      import apply_compliance, resolve_framework_names
 from automation             import (load_profile, AutomationRunner, ScanOutcome,
                                     run_schedule, ProfileError, ScheduleError,
                                     normalize_target)
@@ -69,7 +75,7 @@ from agentic.evidence_store import EvidenceStore
 from agentic.llm_client     import LLMConfig, LLMConfigError, OpenAICompatibleClient
 from agentic.orchestrator   import Orchestrator, ReplayClientAdapter, replay_registry
 from agentic.planner        import DEFAULT_GOAL as AGENTIC_GOAL
-from agentic.tool_registry  import ToolRegistry
+from agentic.tool_registry  import PHASE4_TOOLS, PHASE6_TOOLS, ToolRegistry
 
 log = get_logger(__name__)
 
@@ -129,6 +135,10 @@ ALL_MODULES = [
     "ssrf",
     "api",
     "ai",
+    "lfi",
+    "ssti",
+    "xxe",
+    "cmdi",
 ]
 
 MODULE_LABELS = {
@@ -142,6 +152,10 @@ MODULE_LABELS = {
     "ssrf":    "SSRF (A10:2021)",
     "api":     "API Security Top 10 (2023)",
     "ai":      "AI / LLM Top 10 (2025)",
+    "lfi":     "Local File Inclusion (A01:2021)",
+    "ssti":    "Server-Side Template Injection (A03:2021)",
+    "xxe":     "XML External Entity Injection (A05:2021)",
+    "cmdi":    "Command Injection (A03:2021)",
 }
 
 def _tag(findings: list, module: str) -> list:
@@ -276,6 +290,47 @@ def _install_rate_limit(session: requests.Session, args: argparse.Namespace):
     return (manager, monitor)
 
 
+def _compliance_catalog_paths(args: argparse.Namespace) -> list:
+    """Catalog paths for this run (§J.5): ``--compliance-catalog``, else config.
+
+    ``--compliance-catalog`` replaces the ``config.yaml`` ``compliance.catalog_paths``
+    list entirely. A malformed config value is a :class:`CatalogError` (exit 2).
+    """
+    cli_paths = getattr(args, "compliance_catalog", None)
+    if cli_paths:
+        return [str(p).strip() for p in cli_paths if str(p).strip()]
+    raw = load_config().get("compliance.catalog_paths", []) or []
+    if isinstance(raw, str):
+        raw = [raw]
+    if not isinstance(raw, list) or any(not isinstance(p, str) or not p.strip()
+                                        for p in raw):
+        raise CatalogError("config.yaml: compliance.catalog_paths must be a list of paths")
+    return [p.strip() for p in raw]
+
+
+def _compliance_frameworks(args: argparse.Namespace) -> tuple:
+    """Resolve ``--compliance`` at run start (§J.5) -> ``(framework_names, paths)``.
+
+    Loads the catalogs (built-ins, then the operator catalogs) and resolves the
+    requested names; ``all`` is every loaded framework. Raises
+    :class:`CatalogError` -> exit 2 for a malformed catalog, an unknown framework
+    name, or ``all`` with no catalog loaded at all.
+    """
+    requested = [name.strip().lower()
+                 for name in str(getattr(args, "compliance", "") or "").split(",")
+                 if name.strip()]
+    if not requested:
+        raise CatalogError("--compliance needs at least one framework name or 'all'")
+    paths = _compliance_catalog_paths(args)
+    catalogs = load_catalogs(paths)
+    names = resolve_framework_names(requested, catalogs)
+    if not names:
+        raise CatalogError(
+            "no compliance catalogs loaded; supply --compliance-catalog or use "
+            "built-in catalogs (available from Phase 5c)")
+    return names, paths
+
+
 def run_scan(args: argparse.Namespace, collect: bool = False):
     print(BANNER, file=sys.stderr)
     log.info("Target : %s", args.url)
@@ -305,6 +360,10 @@ def run_scan(args: argparse.Namespace, collect: bool = False):
     _sqli_payloads = resolve_payloads(w, "sqli")
     _xss_payloads  = resolve_payloads(w, "xss")
     _ssrf_payloads = resolve_payloads(w, "ssrf")
+    _lfi_payloads  = resolve_payloads(w, "lfi")
+    _ssti_payloads = resolve_payloads(w, "ssti")
+    _xxe_payloads  = resolve_payloads(w, "xxe")
+    _cmdi_payloads = resolve_payloads(w, "cmdi")
 
     module_errors: dict = {}
     module_stats:  dict = {}
@@ -349,7 +408,8 @@ def run_scan(args: argparse.Namespace, collect: bool = False):
     # ── Phase 2: crawler (feeds SQLi, XSS, BAC, SSRF; crypto reuses its URLs) ──
     forms      = []
     url_params = []
-    needs_crawl = any(m in args.modules for m in ("sqli", "xss", "bac", "ssrf"))
+    needs_crawl = any(m in args.modules
+                      for m in ("sqli", "xss", "bac", "ssrf", "lfi", "ssti", "xxe"))
     if needs_crawl:
         print(f"{C_CYAN}[2/3] Crawler...{C_RESET}", file=sys.stderr)
         crawler = WebCrawler(
@@ -385,6 +445,31 @@ def run_scan(args: argparse.Namespace, collect: bool = False):
         sc.scan_url_params(url_params)
         return sc.findings
 
+    def _lfi(s):
+        sc = LfiScanner(**opts(s), custom_payloads=_lfi_payloads)
+        sc.scan_forms(forms)
+        sc.scan_url_params(url_params)
+        return sc.findings
+
+    def _ssti(s):
+        sc = SstiScanner(**opts(s), custom_payloads=_ssti_payloads)
+        sc.scan_forms(forms)
+        sc.scan_url_params(url_params)
+        return sc.findings
+
+    def _xxe(s):
+        sc = XxeScanner(**opts(s), custom_payloads=_xxe_payloads)
+        sc.scan_forms(forms)
+        sc.scan_url_params(url_params)
+        return sc.findings
+
+    def _cmdi(s):
+        sc = CmdiScanner(**opts(s), custom_payloads=_cmdi_payloads)
+        sc.scan()                       # the target URL's own query parameters (§L.4)
+        sc.scan_forms(forms)            # crawler output, when another module crawled
+        sc.scan_url_params(url_params)
+        return sc.findings
+
     def _params(cls, **extra):
         def job(s):
             sc = cls(**opts(s), **extra)
@@ -397,6 +482,14 @@ def run_scan(args: argparse.Namespace, collect: bool = False):
         phase3["sqli"] = _sqli
     if "xss" in args.modules:
         phase3["xss"] = _xss
+    if "lfi" in args.modules:
+        phase3["lfi"] = _lfi
+    if "ssti" in args.modules:
+        phase3["ssti"] = _ssti
+    if "xxe" in args.modules:
+        phase3["xxe"] = _xxe
+    if "cmdi" in args.modules:
+        phase3["cmdi"] = _cmdi
     if url_params:
         if "bac" in args.modules:
             phase3["bac:params"] = _params(BrokenAccessControlScanner)
@@ -469,6 +562,26 @@ def run_scan(args: argparse.Namespace, collect: bool = False):
             all_findings = _merge_agentic_findings(all_findings, agentic_result.findings)
             if agentic_result.findings:
                 _recount_summary(summary, all_findings)
+
+    # Compliance layer (Layer 3, §J): map the final findings onto the requested
+    # framework catalogs and attach compliance_refs to each finding (additive).
+    # With --compliance off none of this runs, so every report stays
+    # byte-identical to v2.1.3-agentic-phase4 (§J.7). Compliance does not need
+    # --agentic (native-only findings map too, with an evidence_note).
+    compliance_block = None
+    compliance_error = False
+    compliance_frameworks = list(getattr(args, "_compliance_frameworks", None) or [])
+    if compliance_frameworks:
+        try:
+            compliance_block = apply_compliance(
+                all_findings, compliance_frameworks,
+                catalog_paths=list(getattr(args, "_compliance_catalog_paths", None) or []))
+        except CatalogError as exc:
+            compliance_error = True
+            log.error("compliance mapping failed: %s", exc)
+        else:
+            print(f"  {C_BOLD}Compliance{C_RESET}    : "
+                  f"{', '.join(compliance_block.framework_names())}", file=sys.stderr)
 
     _print_summary(all_findings, elapsed)
     vc = summary.get("verification_counts", {})
@@ -546,12 +659,14 @@ def run_scan(args: argparse.Namespace, collect: bool = False):
               f"({', '.join(module_errors)}){C_RESET}", file=sys.stderr)
     _write_output(all_findings, args, chains=chains, summary=summary, delta=delta,
                   base=base, network=network, agentic_usage=agentic_usage,
-                  agentic_delta=agentic_delta)
+                  agentic_delta=agentic_delta,
+                  compliance=(compliance_block.to_dict()
+                              if compliance_block is not None else None))
 
     fail_on   = getattr(args, "fail_on", "high")
     fail_sevs = _FAIL_SEVERITIES.get(fail_on, {"CRITICAL", "HIGH"})
-    if ingest_error:
-        exit_code = 2                                   # malformed import = config failure
+    if ingest_error or compliance_error:
+        exit_code = 2                    # malformed import / compliance = config failure
     elif any(f.get("severity") in fail_sevs for f in _fail_on_findings(args, all_findings)):
         exit_code = 1
     else:
@@ -684,6 +799,7 @@ def _write_output(
     network: Optional[dict] = None,
     agentic_usage: Optional[dict] = None,
     agentic_delta: Optional[dict] = None,
+    compliance: Optional[dict] = None,
 ) -> None:
     from reporter import JsonReporter, HtmlReporter, MarkdownReporter, SarifReporter
     base = base or _compute_base(args)
@@ -705,6 +821,10 @@ def _write_output(
         data["agentic_usage"] = agentic_usage
     if agentic_delta is not None:
         data["agentic_delta"] = agentic_delta
+    # Layer 3 (compliance, §J): present only with --compliance on — omitted
+    # entirely when off so every report stays byte-identical (§J.7).
+    if compliance is not None:
+        data["compliance"] = compliance
     # HTML is always generated
     path = HtmlReporter().save(data, f"{base}.html")
     log.info("%s[+] HTML  : %s%s", C_GREEN, path, C_RESET)
@@ -737,6 +857,27 @@ def enabled_modules(cfg=None) -> list:
     """Modules that ``--modules all`` runs: every one not switched off in config.yaml."""
     cfg = cfg if cfg is not None else load_config()
     return [m for m in ALL_MODULES if cfg.get(f"modules.{m}", True) is not False]
+
+
+def _valid_module_names(agentic: bool = False) -> list:
+    """Names accepted in ``--modules``: the native modules, plus the Phase 4
+    reconnaissance tools **only** with ``--agentic`` on (§I.4)."""
+    return list(ALL_MODULES) + ((list(PHASE4_TOOLS) + list(PHASE6_TOOLS))
+                                if agentic else [])
+
+
+def _resolve_module_list(text: str, *, agentic: bool = False) -> list:
+    """``--modules`` (comma-separated) -> a validated list of module names.
+
+    Raises :class:`ValueError` for a name that is not valid for this run (the
+    Phase 4 tools are agentic-only, so they are rejected with ``--agentic`` off).
+    """
+    names = [m.strip().lower() for m in str(text or "").split(",") if m.strip()]
+    valid = _valid_module_names(agentic)
+    invalid = sorted(set(names) - set(valid))
+    if invalid:
+        raise ValueError(f"Unknown modules: {invalid}. Valid: {valid}")
+    return names
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -849,6 +990,21 @@ Examples:
         help=("Merge findings from an external report (SARIF 2.1.0 or AWPTF native JSON). "
               "Repeatable. Imported findings are marked source=imported / suspected and are "
               "never auto-confirmed."),
+    )
+    parser.add_argument(
+        "--compliance", default=None, metavar="NAMES",
+        help=("Map findings onto compliance framework controls (Layer 3; "
+              "docs/AGENTIC_DESIGN.md §J). Comma-separated framework names, or "
+              "'all' for every loaded catalog. Unknown name, malformed catalog, "
+              "or 'all' with no catalog = exit 2. Off by default; does not "
+              "require --agentic. Not legal advice."),
+    )
+    parser.add_argument(
+        "--compliance-catalog", action="append", default=None,
+        metavar="PATH", dest="compliance_catalog",
+        help=("Load an operator compliance catalog (data-only YAML/JSON; §J.2). "
+              "Repeatable; replaces the config.yaml compliance.catalog_paths list "
+              "and any catalog with the same framework slug."),
     )
     parser.add_argument(
         "--delta", action="store_true", default=False,
@@ -1038,9 +1194,38 @@ def _agentic_modules(args: argparse.Namespace) -> list:
     return [m.strip().lower() for m in text.split(",") if m.strip()]
 
 
+def _agentic_tool_options(profile: AgenticProfile) -> dict:
+    """Profile options for the Phase 4 / Phase 6 tools (§I.4, §I.6, §K.6)."""
+    return {
+        "nmap_path": profile.nmap_path,
+        "subfinder_path": profile.subfinder_path,
+        "vuln_db_path": profile.vuln_db_path,
+        "subdomain_cap": profile.subdomain_cap,
+        "subdomain_dns_fallback": profile.subdomain_dns_fallback,
+        # Phase 6 browser tool options (§K.6).
+        "browser_timeout": profile.browser_timeout,
+        "browser_page_timeout": profile.browser_page_timeout,
+        "browser_networkidle_timeout": profile.browser_networkidle_timeout,
+        "browser_js_bundle_cap": profile.browser_js_bundle_cap,
+        "browser_network_cap": profile.browser_network_cap,
+    }
+
+
 def _agentic_registry(args: argparse.Namespace) -> ToolRegistry:
-    """The agentic tool registry: restricted to the enabled module set (§E)."""
-    return ToolRegistry(_agentic_modules(args))
+    """The agentic tool registry: the enabled modules **plus** any enabled
+    Phase 4 / Phase 6 tool (§E, §I.4, §K.1).
+
+    The four Phase 4 tools (``nmap``, ``subdomains``, ``server_analysis``,
+    ``vuln_lookup``) and the Phase 6 read-only ``browser`` tool are agentic-only:
+    they are accepted here only because this registry is built for an agentic
+    run, and only when named in the run's enabled module set (``--modules``).
+    Their options come from the effective profile (``nmap_path``,
+    ``subfinder_path``, ``vuln_db_path``, ``subdomain_cap``,
+    ``subdomain_dns_fallback``, and the five ``browser_*`` keys).
+    """
+    profile = getattr(args, "_agentic_profile", None) or AgenticProfile()
+    return ToolRegistry(_agentic_modules(args), agentic_tools=True,
+                        tool_options=_agentic_tool_options(profile))
 
 
 def _agentic_scope(args: argparse.Namespace) -> list:
@@ -1300,6 +1485,20 @@ def main() -> int:
     if rc:
         return rc
 
+    # Compliance layer (Layer 3, §J.5): catalogs are loaded and the requested
+    # frameworks resolved at run start, before any target request. A malformed
+    # catalog, an unknown framework or "--compliance all" with no catalog loaded
+    # is a configuration error (exit 2).
+    if getattr(args, "compliance", None):
+        try:
+            args._compliance_frameworks, args._compliance_catalog_paths = \
+                _compliance_frameworks(args)
+        except CatalogError as exc:
+            log.error("compliance configuration rejected: %s", exc)
+            return 2
+    elif getattr(args, "compliance_catalog", None):
+        log.warning("--compliance-catalog has no effect without --compliance")
+
     # Out-of-band approval: one helper action, no scan and no target request.
     if args.agentic_approve_action:
         return run_agentic_approve_action(args)
@@ -1340,10 +1539,11 @@ def main() -> int:
             log.error("Every module is disabled in config.yaml")
             return 2
     else:
-        args.modules = [m.strip().lower() for m in args.modules.split(",")]
-        invalid = set(args.modules) - set(ALL_MODULES)
-        if invalid:
-            log.error("Unknown modules: %s. Valid: %s", sorted(invalid), ALL_MODULES)
+        try:
+            args.modules = _resolve_module_list(
+                args.modules, agentic=bool(getattr(args, "agentic", False)))
+        except ValueError as exc:
+            log.error("%s", exc)
             return 2                        # configuration error, not "findings"
 
     return run_scan(args)

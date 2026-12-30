@@ -28,6 +28,7 @@ COPY utils/ utils/
 COPY ingest/ ingest/
 COPY automation/ automation/
 COPY agentic/ agentic/
+COPY compliance/ compliance/
 COPY data/ data/
 
 # Run as an unprivileged user

@@ -78,5 +78,8 @@ Thumbs.db
 # =========================
 build/
 dist/
-*.egg-info/awptf-web-console/
+*.egg-info/
 run.txt
+
+# Private web console lives in its own repo; not tracked by the public scanner.
+awptf-web-console/

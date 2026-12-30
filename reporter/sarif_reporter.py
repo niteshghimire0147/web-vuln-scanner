@@ -142,6 +142,22 @@ class SarifReporter:
         if agentic_usage:
             run.setdefault("properties", {})["agenticUsage"] = agentic_usage
 
+        # Layer 3 (compliance): the compliance block travels as a run property
+        # together with the catalog identity of each framework. Omitted entirely
+        # with --compliance off, so SARIF stays byte-identical to
+        # v2.1.3-agentic-phase4 (docs/AGENTIC_DESIGN.md §J.7).
+        compliance = data.get("compliance")
+        if compliance:
+            props = run.setdefault("properties", {})
+            props["compliance"] = compliance
+            props["compliance_catalog"] = [
+                {"framework": fw.get("framework"),
+                 "catalog_version": fw.get("catalog_version"),
+                 "effective_date": fw.get("effective_date"),
+                 "source": fw.get("source")}
+                for fw in compliance.get("frameworks", [])
+            ]
+
         return {
             "version": _SARIF_VERSION,
             "$schema": _SCHEMA_URI,

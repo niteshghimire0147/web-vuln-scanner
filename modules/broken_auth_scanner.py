@@ -15,12 +15,14 @@ import json
 import math
 import re
 import time
-from typing import List, Optional
+from typing import List, Optional, Tuple
 from urllib.parse import urljoin, urlparse
 
 import requests
 from bs4 import BeautifulSoup
 from .scanner_base import ScannerBase, fill_form
+from utils.config import load_config
+from utils.payload_loader import load_payload_lines
 
 
 class BrokenAuthScanner(ScannerBase):
@@ -62,6 +64,59 @@ class BrokenAuthScanner(ScannerBase):
         ("manager",       "manager"),
         ("support",       "support"),
     ]
+
+    # ── Extra credentials from data/auth.txt (Phase 8, §L.2) ──────────────
+    # Append-only extension: DEFAULT_CREDENTIALS stays authoritative; the
+    # ``user:pass`` rows of the data file are appended after it (de-duplicated)
+    # and the number of attempts per login URL is bounded.
+    EXTRA_CREDENTIALS_FILE = "auth"
+    MAX_EXTRA_CREDENTIALS = 50
+    # Credential pairs tried per discovered login URL. Kept deliberately LOW:
+    # a higher value can lock real user accounts on sites that enforce account
+    # lockout. Configurable via ``auth.max_credential_tests`` in config.yaml —
+    # only raise it against systems you control, or with explicit authorization
+    # that accepts the lockout risk.
+    MAX_CREDENTIAL_TESTS = 8             # default merged pairs tried per login URL
+
+    @classmethod
+    def default_credentials(cls) -> List[Tuple[str, str]]:
+        """``DEFAULT_CREDENTIALS`` plus the ``user:pass`` rows of data/auth.txt (§L.2).
+
+        A row without ``:`` is skipped; the pair is split on the first ``:`` so an
+        empty password stays ``""``; duplicate pairs are dropped. A missing or
+        empty data file leaves the hardcoded list unchanged.
+        """
+        credentials: List[Tuple[str, str]] = list(cls.DEFAULT_CREDENTIALS)
+        seen = set(credentials)
+        for line in load_payload_lines(cls.EXTRA_CREDENTIALS_FILE,
+                                       cap=cls.MAX_EXTRA_CREDENTIALS):
+            if ":" not in line:
+                continue
+            username, _, password = line.partition(":")
+            pair = (username.strip(), password.strip())
+            if not pair[0] or pair in seen:
+                continue
+            seen.add(pair)
+            credentials.append(pair)
+        return credentials
+
+    def _max_credential_tests(self) -> int:
+        """Per-login credential-attempt cap, from ``auth.max_credential_tests``.
+
+        Reads config.yaml (``auth.max_credential_tests``) and falls back to the
+        class default :data:`MAX_CREDENTIAL_TESTS`. The default is kept low on
+        purpose: a high value can lock real user accounts on sites that enforce
+        account lockout. A missing, non-numeric or negative value falls back to
+        the default; ``0`` disables the default-credential attempts entirely.
+        """
+        raw = load_config().get("auth.max_credential_tests", self.MAX_CREDENTIAL_TESTS)
+        if isinstance(raw, bool):
+            return self.MAX_CREDENTIAL_TESTS
+        try:
+            value = int(raw)
+        except (TypeError, ValueError):
+            return self.MAX_CREDENTIAL_TESTS
+        return value if value >= 0 else self.MAX_CREDENTIAL_TESTS
 
     # ── JWT Vulnerability Signatures ──────────────────────────────────────
     JWT_PATTERN = re.compile(
@@ -163,7 +218,7 @@ class BrokenAuthScanner(ScannerBase):
         if self.LOGGED_IN.search(failed.text):
             return      # even a failed login shows "log out": success is not observable
 
-        for username, password in self.DEFAULT_CREDENTIALS[:8]:
+        for username, password in self.default_credentials()[: self._max_credential_tests()]:
             try:
                 resp = self._login_attempt(login_url, username, password)
                 time.sleep(self.delay)
