@@ -3,7 +3,7 @@ Phase 8c tests — the payload-file extensions (docs/AGENTIC_DESIGN.md §L.2).
 
 ``utils/payload_loader.load_payload_lines`` and its three consumers:
 ``broken_access_control`` (data/bac.txt → admin paths), ``broken_auth_scanner``
-(data/auth.txt → default credentials, ``MAX_CREDENTIAL_TESTS = 20``) and
+(data/auth.txt → default credentials, ``MAX_CREDENTIAL_TESTS = 8``) and
 ``info_disclosure`` (data/paths.txt → sensitive paths). The hardcoded lists
 stay authoritative: the data entries are appended, de-duplicated and capped,
 a missing/empty data file falls back to the hardcoded list, and the existing
@@ -25,6 +25,7 @@ from modules import info_disclosure as info_module
 from modules.broken_access_control import BrokenAccessControlScanner
 from modules.broken_auth_scanner import BrokenAuthScanner
 from modules.info_disclosure import InfoDisclosureScanner
+from utils.config import Config
 from utils.payload_loader import load_payload_lines
 
 
@@ -147,7 +148,14 @@ def test_auth_default_credentials_cap_and_empty_file_fallback(monkeypatch):
 
 
 def test_auth_default_credential_attempts_reach_the_data_pairs(monkeypatch):
+    """With the cap raised, the appended data/auth.txt pairs are tried too.
+
+    The default cap is 8 (account-lockout safety), which only reaches the 15
+    hardcoded DEFAULT_CREDENTIALS; the data pairs follow them in the merged
+    list, so this test raises the configured cap to observe those attempts.
+    """
     attempts = []
+    cap = 20
 
     class _Resp:
         status_code = 200
@@ -156,6 +164,8 @@ def test_auth_default_credential_attempts_reach_the_data_pairs(monkeypatch):
         def __init__(self, url):
             self.url = url
 
+    monkeypatch.setattr(auth_module, "load_config",
+                        lambda *a, **k: Config({"auth": {"max_credential_tests": cap}}))
     scanner = BrokenAuthScanner(session=requests.Session(),
                                 target_url="http://auth.local", verbose=False)
 
@@ -170,7 +180,7 @@ def test_auth_default_credential_attempts_reach_the_data_pairs(monkeypatch):
     assert ("admin", "123456") in pairs                   # a data/auth.txt pair
     assert ("admin", "") in pairs
     merged = BrokenAuthScanner.default_credentials()
-    assert len(pairs) == min(len(merged), BrokenAuthScanner.MAX_CREDENTIAL_TESTS)
+    assert len(pairs) == min(len(merged), cap)            # bounded by the configured cap
     assert scanner.findings == []
 
 

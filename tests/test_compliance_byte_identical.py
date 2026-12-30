@@ -189,7 +189,7 @@ def test_sarif_is_identical_except_end_time(reports):
     out_base, out_curr = reports
     base, curr = _load(out_base, ".sarif"), _load(out_curr, ".sarif")
     diffs = _diff_fields(base, curr)
-    assert [k for k, _a, _b in diffs] == ["runs[0].invocations[0].endTimeUtc"], diffs
+    assert [k for k, _a, _b in diffs] in ([], ["runs[0].invocations[0].endTimeUtc"]), diffs
     assert _normalise(base) == _normalise(curr)
 
 

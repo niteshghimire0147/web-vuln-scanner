@@ -5,7 +5,23 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
-_Nothing yet._
+### Fixed
+- **Docker image** now copies `compliance/` into the image (after `agentic/`). `main.py` imports
+  `compliance`, so the container previously crashed with `No module named 'compliance'`.
+- **Packaging:** `pip install .` failed with `No module named 'agentic'`; `agentic*` is now in the
+  setuptools package list. `requires-python` is raised to `>=3.10` and the mypy `python_version` to
+  `3.10`, matching the 3.10–3.13 CI matrix and the README.
+- **False positive:** `/.well-known/security.txt` is public by design (RFC 9116) and is no longer
+  reported as a `Sensitive File Exposed` finding (added to the info module's path exclusions).
+- **Flaky test:** the byte-identical SARIF test now tolerates two runs that finish in the same
+  second (identical `endTimeUtc`), accepting either no field differences or only `endTimeUtc`.
+
+### Changed
+- **Account-lockout safety:** the `auth` module's default number of credential pairs tried per
+  login URL is back to **8** (it had risen to 20), which can lock real user accounts. It is now
+  configurable via `auth.max_credential_tests` in `config.yaml` (raise it only against systems you
+  control or with authorization that accepts the lockout risk; `0` skips the default-credential
+  attempts entirely, and a missing, non-numeric or negative value falls back to 8).
 
 ## [2.1.3] - 2026-12-26
 

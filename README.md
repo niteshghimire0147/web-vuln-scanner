@@ -7,7 +7,7 @@
 [![Python](https://img.shields.io/badge/Python-3.10%2B-blue?logo=python)](https://python.org)
 [![OWASP](https://img.shields.io/badge/OWASP-Top%2010%20%7C%20API%20%7C%20AI-red)](https://owasp.org)
 [![MITRE ATT&CK](https://img.shields.io/badge/MITRE-ATT%26CK%20Mapped-orange)](https://attack.mitre.org)
-[![Tests](https://img.shields.io/badge/Tests-1803%20passing%2C%205%20skipped-brightgreen)]()
+[![Tests](https://img.shields.io/badge/Tests-1812%20passing%2C%205%20skipped-brightgreen)]()
 [![License](https://img.shields.io/badge/License-MIT-green)](LICENSE)
 [![Authorized Use Only](https://img.shields.io/badge/Use-Authorized%20Testing%20Only-yellow)]()
 
@@ -445,7 +445,7 @@ web-vuln-scanner/
 │   ├── lfi / cmdi / ssti / xxe   Payload files of the lfi / cmdi / ssti / xxe modules (Phase 8)
 │   └── bac / auth / paths        Appended to the hardcoded lists of bac / auth / info
 │
-├── tests/                        pytest suite (1803 tests) with HTTP mocking
+├── tests/                        pytest suite (1812 tests) with HTTP mocking
 ├── .github/workflows/ci.yml      CI: tests (Py 3.10–3.13), bandit, Docker build
 ├── pyproject.toml                Packaging + pytest/coverage/bandit/mypy config
 ├── Dockerfile                    Container image (non-root)
@@ -839,7 +839,7 @@ python main.py -u http://target.com -o myreport --json --markdown
 ## 🧪 Testing
 
 ```
-1803 passed, 5 skipped   (scanner)  ·  390 passed (web console back end)  ·  105 passed (web console front end)
+1812 passed, 5 skipped   (scanner)  ·  429 passed, 2 skipped (web console back end)  ·  160 passed (web console front end)
 Coverage: 86% of the scanner, statements and branches (pytest --cov)
 ```
 
@@ -1102,8 +1102,9 @@ short-lived JWTs, roles (admin / operator / viewer), server-side scope validatio
 loopback, link-local and metadata addresses (re-checked before every scan), encrypted-at-rest session
 cookies and redaction of secrets from stored findings and downloads. Failed logins are throttled, refresh
 tokens work once and are revoked on logout, self-registration is off in production by default, and a
-production instance refuses to start with a default or short signing key. The console is still pinned to
-scanner **v2.1.2**: it does not have the v2.1.3 scanner fixes until its submodule is updated.
+production instance refuses to start with a default or short signing key. The console is pinned to
+scanner **v2.1.3** (commit `48616aa`, tag `v2.1.3-agentic-phase8`); moving the pin means updating its
+`scanner/` submodule and the `SCANNER_EXPECTED_VERSION` / `SCANNER_EXPECTED_COMMIT` values.
 See its README and `docs/SECURITY.md`.
 
 ## Known Limitations
@@ -1114,7 +1115,7 @@ See its README and `docs/SECURITY.md`.
 | Session token entropy | Estimated from one cookie's length and alphabet, so it finds short tokens, not long predictable ones |
 | Default credentials | Needs an HTML login form or conventional field names; a JavaScript-only login is not driven |
 | Measured accuracy | v2.1.2 and v2.1.3 have not been re-run on DVWA or the production site, so their precision and recall are unknown |
-| Console | Pinned to scanner v2.1.2; login throttling is per client address, so guessing spread over many addresses is not stopped; an access token stays valid up to 15 minutes after logout; the session cookie appears in the scanner's argv while a scan runs |
+| Console | Pinned to scanner v2.1.3; login throttling is per client address, so guessing spread over many addresses is not stopped; an access token stays valid up to 15 minutes after logout; the session cookie appears in the scanner's argv while a scan runs |
 | BAC / BOLA confirmation | `bac` IDOR/forced-browsing/verb-tampering and `api` BOLA stay `suspected`: a `confirmed` verdict needs sensitive-content-marker extraction (BAC) or a second identity/baseline (BOLA), both out of scope this release. Reported honestly rather than inflated to `confirmed` |
 | Payload files | `data/lfi.txt`, `cmdi.txt`, `ssti.txt`, `xxe.txt` are the payload files of the `lfi` / `cmdi` / `ssti` / `xxe` modules; `data/bac.txt`, `auth.txt`, `paths.txt` are appended to the hardcoded lists of `bac` / `auth` / `info` (the hardcoded lists stay authoritative; `robots.txt` / `sitemap.xml` rows and query-only `?…` rows are skipped to keep the existing false-positive guards). `--modules all` now includes the four new modules |
 | Crawling | Depth-limited; JavaScript-rendered SPAs (React, Vue, Angular) require supplemental tooling (Playwright/Selenium) |

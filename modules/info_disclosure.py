@@ -62,10 +62,11 @@ EXTRA_PATH_SEVERITY = "MEDIUM"
 
 #: Paths the module deliberately never treats as "sensitive files" — the
 #: existing false-positive guards of ``SENSITIVE_PATHS`` (§L.2): robots.txt is
-#: public and examined by ``_check_robots``; sitemap.xml is a public index.
-#: A data-file row for one of them is skipped, so the extension cannot
-#: reintroduce a finding the hardcoded list rejects by design.
-EXTRA_PATH_EXCLUSIONS = frozenset({"/robots.txt", "/sitemap.xml"})
+#: public and examined by ``_check_robots``; sitemap.xml is a public index;
+#: /.well-known/security.txt is a public contact file (RFC 9116), published on
+#: purpose and not an exposure. A data-file row for one of them is skipped, so
+#: the extension cannot reintroduce a finding the hardcoded list rejects by design.
+EXTRA_PATH_EXCLUSIONS = frozenset({"/robots.txt", "/sitemap.xml", "/.well-known/security.txt"})
 
 
 def sensitive_paths() -> List[Tuple[str, str, str]]:

@@ -9,7 +9,11 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(__file__)))
 
 import responses as resp_mock
 import requests
-from modules.info_disclosure import InfoDisclosureScanner
+from modules.info_disclosure import (
+    InfoDisclosureScanner,
+    sensitive_paths,
+    EXTRA_PATH_EXCLUSIONS,
+)
 
 TARGET = "http://testapp.local"
 PROBE  = TARGET + "/this-path-does-not-exist-8f3a2b1c"
@@ -299,3 +303,26 @@ def test_robots_without_sensitive_paths_not_reported():
                   body="User-agent: *\nDisallow: /cart\n", headers={"Content-Type": "text/plain"})
     _add_catchall_404()
     assert not [f for f in make_scanner().scan() if "robots" in f["title"]]
+
+
+def test_well_known_security_txt_is_excluded_by_design():
+    """/.well-known/security.txt is public by design (RFC 9116), so it is
+    excluded and never appended as a data/paths.txt 'sensitive file'."""
+    assert "/.well-known/security.txt" in EXTRA_PATH_EXCLUSIONS
+    assert "/.well-known/security.txt" not in {p for p, _d, _s in sensitive_paths()}
+
+
+@resp_mock.activate
+def test_well_known_security_txt_is_not_a_sensitive_file():
+    """Serving a real security.txt at 200 must produce no 'Sensitive File
+    Exposed' finding for it (regression: it was reported as MEDIUM)."""
+    body = ("Contact: mailto:security@example.com\n"
+            "Expires: 2030-01-01T00:00:00.000Z\n")
+    resp_mock.add(resp_mock.GET, TARGET + "/.well-known/security.txt",
+                  body=body, status=200, headers={"Content-Type": "text/plain"})
+    _add_catchall_404()
+
+    findings = make_scanner().scan()
+    flagged = [f for f in findings
+               if "Sensitive File Exposed" in f.get("title", "") and "security.txt" in str(f)]
+    assert flagged == [], flagged

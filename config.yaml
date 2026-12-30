@@ -28,6 +28,15 @@ modules:             # false = left out of `--modules all`
   xxe:     true      # A05:2021 — XML External Entity Injection (query-param XML only)
   cmdi:    true      # A03:2021 — OS Command Injection
 
+# Broken Authentication module (A07:2021) tunables.
+auth:
+  # Credential pairs tried per discovered login URL. Kept LOW by default: a
+  # higher value can LOCK REAL USER ACCOUNTS on sites that enforce account
+  # lockout. Only raise this against systems you control (e.g. a lab) or with
+  # explicit authorization that accepts the lockout risk. Set to 0 to skip the
+  # default-credential attempts entirely.
+  max_credential_tests: 8
+
 false_positive:
   enabled: true
   min_body_diff_bytes: 50
