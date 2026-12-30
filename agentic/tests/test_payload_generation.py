@@ -27,6 +27,7 @@ from agentic.tools.awptf_scan_tool import (MAX_STEP_PAYLOADS, MODULE_SPECS,
                                            PAYLOAD_DENY, PAYLOAD_MAX_CHARS,
                                            AwptfScanTool, validated_payloads)
 from agentic.tools.base_tool import ExecutionContext
+from modules.sql_injection import UNION_PROBES
 
 RUN = "run-payloads"
 TARGET = "https://x.test"
@@ -232,7 +233,10 @@ def test_a_bounded_payload_runs_through_the_real_sqli_module_and_the_gate(tmp_pa
     record = executor.execute(step)
 
     assert record.status == "ok" and record.classification == "read_only"
-    assert len(resp_mock.calls) == 1, "one request for the one custom payload"
+    # The custom payload list bounds the error probes (one request for the one custom
+    # payload); after the detection hit the bounded §M.6 UNION SELECT DB-metadata
+    # probes follow (they find no DB version in this mocked body).
+    assert len(resp_mock.calls) == 1 + len(UNION_PROBES)
     assert len(record.admitted_findings) == 1
     finding = record.admitted_findings[0]
     assert finding["payload"] == "'"

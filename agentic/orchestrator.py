@@ -45,7 +45,8 @@ from agentic.evaluator import (Evaluator, EvaluatorDecision, EvaluatorInvalid,
 from agentic.executor import Executor, StepRecord
 from agentic.llm_client import LLMResult, estimate_cost
 from agentic.plan import Plan
-from agentic.planner import DEFAULT_GOAL, PlanInvalid, Planner
+from agentic.planner import (DEFAULT_GOAL, EVIDENCE_REFS_MAX, FINDING_TYPES_MAX, PlanInvalid,
+                             Planner)
 from agentic.replay import (LLMProviderError, RunRecord, RunStore, approval_references,
                             load_state, record_run_summary, save_state, state_path)
 from agentic.storage import now_iso
@@ -584,7 +585,12 @@ class Orchestrator:
         }
 
     def _planner_evidence(self) -> Dict[str, Any]:
-        """The caller's context plus a bounded view of the run's own findings."""
+        """The caller's context plus a bounded view of the run's own findings.
+
+        Phase 12c (§M.8): also carries the run's ``evidence_refs`` (bounded,
+        ``EVIDENCE_REFS_MAX``) and the ``finding_types`` seen so far (bounded,
+        ``FINDING_TYPES_MAX``); the planner re-bounds both into the untrusted block.
+        """
         summary = dict(self.evidence_summary)
         ordered = sorted(self._module_rows().items(),
                          key=lambda item: (-item[1]["dropped"], -item[1]["admitted"],
@@ -593,8 +599,22 @@ class Orchestrator:
             "admitted": [self._finding_row(f) for f in self._findings[-_DROPPED_REASON_LIMIT:]],
             "dropped": len(self._dropped),
             "findings_by_module": dict(ordered[:_PLANNER_MODULE_LIMIT]),
+            "evidence_refs": list(self._evidence_refs[-EVIDENCE_REFS_MAX:]),
+            "finding_types": self._finding_types(),
         }
         return summary
+
+    def _finding_types(self) -> List[str]:
+        """Distinct finding types (type, else module, else title) seen so far — bounded."""
+        types: List[str] = []
+        for finding in self._findings:
+            label = str(finding.get("type") or finding.get("module")
+                        or finding.get("title") or "").strip()
+            if label and label not in types:
+                types.append(label)
+            if len(types) == FINDING_TYPES_MAX:
+                break
+        return types
 
     def _prompt_findings(self) -> Dict[str, Any]:
         """What the evaluator may see of the findings (titles + status, no bodies)."""

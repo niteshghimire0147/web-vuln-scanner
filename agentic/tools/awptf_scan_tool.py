@@ -49,6 +49,11 @@ from modules.lfi_scanner import LfiScanner
 from modules.ssti_scanner import SstiScanner
 from modules.xxe_scanner import XxeScanner
 from modules.cmdi_scanner import CmdiScanner
+from modules.nosqli_scanner import NosqliScanner
+from modules.ldap_scanner import LdapScanner
+from modules.deser_scanner import DeserScanner
+from modules.xpath_scanner import XpathScanner
+from modules.graphql_scanner import GraphqlScanner
 
 # module name -> {class, declared worst-case side_effect}. The declared
 # side_effect is the whole module's worst case; per-action policy is
@@ -78,6 +83,15 @@ MODULE_SPECS: Dict[str, Dict[str, Any]] = {
     # Phase 8 (§L.4), batch 8b: GET-only xxe (query-parameter XML) and cmdi.
     "xxe":     {"cls": XxeScanner,                   "side_effect": "state_changing"},
     "cmdi":    {"cls": CmdiScanner,                  "side_effect": "state_changing"},
+    # Phase 12 (§M), detection-depth modules: nosqli/ldap/xpath are GET-only
+    # parameter probes (get_inject read_only, post_form state_changing — same
+    # policy as the Phase 8 injection modules); deser POSTs benign serialized
+    # probe bodies (state_changing); graphql sends read-only query probes.
+    "nosqli":  {"cls": NosqliScanner,                 "side_effect": "state_changing"},
+    "ldap":    {"cls": LdapScanner,                   "side_effect": "state_changing"},
+    "deser":   {"cls": DeserScanner,                  "side_effect": "state_changing"},
+    "xpath":   {"cls": XpathScanner,                  "side_effect": "state_changing"},
+    "graphql": {"cls": GraphqlScanner,                "side_effect": "read_only"},
 }
 
 
@@ -101,18 +115,32 @@ def _body_text(value: Any) -> Optional[str]:
 MAX_STEP_PAYLOADS = 5
 #: Each payload: printable, single line, at most this many characters.
 PAYLOAD_MAX_CHARS = 120
-#: Tools whose GET-injection check accepts step payloads (unchanged module code).
-PAYLOAD_MODULES = ("sqli", "xss")
+#: Tools whose detection checks accept step payloads (unchanged module code). Phase 12c
+#: (§M.10) extends the Phase 4 tuple with the Phase 12 detection-depth modules.
+PAYLOAD_MODULES = ("sqli", "xss", "nosqli", "ldap", "deser", "xpath", "graphql")
+#: The one action_kind per payload module that accepts step payloads: the GET-injection
+#: modules carry the payload in a URL parameter, ``deser`` POSTs it as a serialized probe
+#: body and ``graphql`` sends it as the query probe text.
+PAYLOAD_ACTION_KINDS = {
+    "sqli": "get_inject", "xss": "get_inject",
+    "nosqli": "get_inject", "ldap": "get_inject", "xpath": "get_inject",
+    "deser": "post_probe", "graphql": "query_probe",
+}
 #: Query parameters of one URL that a payload step will test.
 MAX_URL_PARAMS = 20
 
 #: Exploit-class markers that are never accepted as a step payload (§I.0, §I.5):
 #: the payloads are detection probes only — no file writes, command shells,
-#: data destruction or privilege changes.
+#: data destruction or privilege changes. Matched case-insensitively against the
+#: lower-cased payload. Phase 12c (§M.10) adds the deserialization gadget /
+#: exploit-framework markers (YAML object/apply, Java serialization stream magic,
+#: ysoserial and the CommonsCollections / InvokerTransformer / TemplatesImpl gadgets).
 PAYLOAD_DENY = (
     "into outfile", "into dumpfile", "load_file", "xp_cmdshell", "drop table",
     "truncate table", "delete from", "insert into", "grant ", "shutdown",
     "--os-shell", "webshell", "web shell",
+    "!!python/object/apply", "ro0ab", "ysoserial", "commonscollections",
+    "invokertransformer", "templatesimpl",
 )
 
 
@@ -329,13 +357,15 @@ class AwptfScanTool:
         url = inputs.get("url")
         if not url or not isinstance(url, str):
             raise ValueError("inputs['url'] (str) is required")
-        # Bounded payload generation (§I.5): only for injection tool steps.
+        # Bounded payload generation (§I.5, §M.10): only for the payload modules' own
+        # payload action kind (GET-injection modules, deser POST probes, graphql queries).
         payloads = validated_payloads(inputs.get("payloads"))
         if payloads and (self.name not in PAYLOAD_MODULES
-                         or inputs.get("action_kind") != "get_inject"):
+                         or inputs.get("action_kind") != PAYLOAD_ACTION_KINDS[self.name]):
             raise ValueError(
                 f"inputs['payloads'] is only accepted for {list(PAYLOAD_MODULES)} "
-                "steps with action_kind 'get_inject'")
+                f"steps with the module's payload action_kind "
+                f"({', '.join(f'{m}={k}' for m, k in PAYLOAD_ACTION_KINDS.items())})")
 
     def _instantiate(self, url: str, ctx: ExecutionContext, session: Any = None,
                      custom_payloads: Optional[List[str]] = None):
@@ -409,10 +439,13 @@ class AwptfScanTool:
             with _recording_clone_session(recorder):
                 module = self._instantiate(url, ctx, session, custom_payloads=payloads)
                 findings: List[dict] = module.scan() or []
-                if url_params:
+                if url_params and hasattr(module, "scan_url_params"):
                     # §I.5: the step's own bounded payloads go through the module's
                     # existing get-injection check — the module code is unchanged.
                     findings = module.scan_url_params(url_params) or []
+                # §M.10: deser / graphql have no scan_url_params — their scan() already
+                # runs with the step payloads (custom_payloads): deser POSTs them as
+                # serialized probe bodies, graphql uses them as the query probe text.
         except Exception as exc:  # module-error isolation
             self._record_coverage(ctx, url, inputs, status="error", finding_count=0,
                                   evidence_refs=recorder.snapshot() if recorder else [])

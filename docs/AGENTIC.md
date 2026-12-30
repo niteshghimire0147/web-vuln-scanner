@@ -1067,3 +1067,139 @@ wiring/e2e tests), `agentic/tests/test_phase8_e2e.py` (6 loopback e2e),
 `compliance/tests/test_phase8_compliance.py` (24),
 `tests/test_phase8_byte_identical.py` (7). Full suite at the 8d STOP:
 **1800 tests, 0 failures, 5 skipped**; `flake8 . --select=E9,F63,F7,F82` clean.
+
+### 13.16 Phase 12 — detection depth expansion (12a–12d)
+
+**What it is.** A native-detection-depth release (design authority
+`docs/AGENTIC_DESIGN.md` §M): five new `ScannerBase` modules (`nosqli`, `ldap`,
+`deser`, `xpath`, `graphql` — 14 → **19 modules**), a deeper proof for two existing
+modules (SQLi **UNION SELECT DB metadata**, SSTI **`{{config}}` field names**), five
+deterministic gate extractors, a bounded crawler, planner guidance, LLM payload
+generation for seven modules, a local-only payload lookup helper and five new finding
+kinds with additive catalog mappings. **No exploitation, no data extraction** — every
+probe is malformed / made-up-class / arithmetic / metadata-only and every finding
+enters the pipeline `suspected` at most. `core/` and `reporter/` are untouched.
+
+| module | OWASP | CWE | detection | gate claim (`evidence`) |
+|---|---|---|---|---|
+| `nosqli` | A03:2021 | CWE-943 | `$ne/$gt/$regex/$where/$exists/$in` operator probes, `$where` timing probes and a `$ne`/`$eq` **boolean contrast** (numeric `contrast_delta_bytes` / `contrast_threshold_bytes`) → frozen NoSQL error marker, or the shared time rule, or the contrast fields | `nosqli: <url> param <param> marker <marker>` · `nosqli: <url> param <param> time <payload> delay <seconds>` · `nosqli: <url> param <param> boolean contrast <true_payload> <false_payload>` |
+| `ldap` | A03:2021 | CWE-90 | filter metacharacter payloads over URL parameters and GET forms → frozen LDAP **marker pair** (engine signature **and** a confirm string) | `ldap: <url> param <param> engine <engine> marker <signature>` |
+| `deser` | A08:2021 | CWE-502 | benign malformed / made-up-class serialized bodies (Java stream magic, pickle, PHP serialize, YAML, JSON type hints) POSTed after a harmless baseline → frozen engine marker, never a gadget chain | `deser: <url> engine <engine> marker <marker>` |
+| `xpath` | A03:2021 | CWE-643 | XPath syntax payloads over URL parameters and GET forms → frozen engine-specific signature (any status — a 200 is evidence, the app swallowed the error) or a generic marker on `status >= 400` with the XPath error context | `xpath: <url> param <param> marker <marker>` |
+| `graphql` | API8:2023 | CWE-200 / CWE-770 / CWE-209 | endpoint discovery over `/graphql`, `/graphiql`, `/api/graphql`, … → read-only introspection, depth, alias, batching and verbose-error probes | `graphql: <url> introspection types <n>` · `… depth <levels>` · `… alias count <n>` · `… batch size <n>` · `… error disclosure <tag>` |
+
+**Deeper proofs for two existing modules.** `sqli` sends the bounded `UNION_PROBES`
+after an error/time candidate and records `proof = "union_select_metadata"` with the
+matched DB version string (`DB_VERSION_PATTERNS`; DB metadata only — never table
+data). `ssti` sends the engine-specific `CONFIG_PROBES` after the arithmetic proof and
+records `proof = "ssti_config_access"` with field **names** only (values are redacted,
+never stored) — the gate refuses a finding whose evidence looks like an extracted
+secret. `PAYLOAD_DENY`-style safety is unchanged: no `/etc/shadow`, no file writes, no
+command shells.
+
+**Gate extractors (5 new, deterministic — no LLM import).** `_extract_nosqli`
+(error marker / time rule / boolean-contrast fields), `_extract_ldap` (marker pair),
+`_extract_deser` (engine marker, not part of the payload), `_extract_xpath` and
+`_extract_graphql` (introspection / depth / alias / batch / error disclosure) are
+registered in `EXTRACTORS`; the claim must appear verbatim in the recorded evidence.
+**12c ruling (§M.3):** the XPath gate is aligned to the module — an engine-specific
+signature on a **200** response is admitted when the body carries the XPath error
+context (`XPATH_CONTEXT_MARKERS`, the module's own table); generic markers keep the
+`status >= 400` + context rule. A module↔gate agreement test covers every frozen marker
+× status {200, 403, 500}.
+
+**Crawler discovery sources (12c, §M.9, `modules/crawler.py`).** After the page crawl
+`WebCrawler.crawl()` runs bounded passive discovery and adds the candidates to the
+returned URL set: `robots.txt` Disallow paths (≤ 20), `sitemap.xml` `<loc>` entries
+(≤ 50), JS bundle path hints `/api/ /v1/ /v2/ /rest/ /graphql` (≤ 30; ≤ 8 bundles),
+HTML comments (≤ 20), `Link:` header targets (≤ 10), 404-page path mentions (≤ 10) and
+numeric path segments recorded as `/{id}` patterns (≤ 20, not fetchable). Candidates
+are same-origin, never session-terminating, never a crawled URL and never duplicated
+across sources; hidden form fields (≤ 40) plus common parameter names are offered by
+`candidate_params()`; `discover=False` switches it off. **Every discovery fetch goes
+through the crawler's session** — `main.py` wraps it with
+`core.rate_limit_manager.guard_session`, so the per-host RateLimitManager and network
+monitor govern robots/sitemap/JS requests like any other scanner request.
+
+**Planner guidance (12c, §M.8, `agentic/planner.py`).** The system prompt gains
+attack-type suggestions per asset type (login form, JSON API, XML endpoint, file
+upload, URL parameter, `file=`/`path=` URLs, `.json` endpoints, `?search=`/`?q=`),
+chain-discovery follow-ups after a finding, a coverage-driven "pick UNTRIED attack
+types" rule and a 5–10-steps-per-iteration goal-decomposition rule (the remaining
+`max_steps` validation is unchanged). The orchestrator's `_planner_evidence()` now also
+carries the run's `evidence_refs` (≤ 10) and `finding_types` (≤ 20);
+`planner_deep_context()` re-bounds both into the untrusted TARGET DATA block next to
+`findings_by_module`.
+
+`planner_deep_context()` re-bounds both into the untrusted TARGET DATA block next to
+`findings_by_module`.
+
+**LLM payload generation for seven modules (12c, §M.10).** `PAYLOAD_MODULES` grows from
+`("sqli", "xss")` to `("sqli", "xss", "nosqli", "ldap", "deser", "xpath", "graphql")`
+with a per-module `PAYLOAD_ACTION_KINDS` map (`get_inject` for sqli/xss/nosqli/ldap/
+xpath, `post_probe` for deser, `query_probe` for graphql). `deser` and `graphql` have
+no `scan_url_params` — their step payloads ride `custom_payloads` into `scan()` (deser
+POSTs them as probe bodies, graphql uses them as the query text). Bounds unchanged: at
+most 5 payloads per step, each ≤ 120 printable single-line characters.
+
+**`PAYLOAD_DENY` extended (12c).** 13 → **19** markers, matched case-insensitively:
+the six deserialization gadget / exploit-framework markers
+`!!python/object/apply`, `ro0ab` (`rO0AB` Java serialization magic), `ysoserial`,
+`commonscollections`, `invokertransformer`, `templatesimpl` join the original 13
+(no write/shell statements). The list is extended, never weakened.
+
+**Local payload lookup helper (12c, optional, §M.11).**
+`agentic/tools/payload_lookup_tool.py::lookup_payloads(category, max_results=20)`
+reads `<dir>/<category>.txt` from an operator-configured **local** directory
+(`PAYLOAD_LOOKUP_DIR` or `payload_lookup_dir`) — no network at all; lines are filtered
+through `PAYLOAD_DENY`, de-duplicated and capped; a missing directory returns `[]` and
+the helper never raises. Its policy pair `("payload_lookup", "lookup")` is reserved
+`read_only`; the tool is not registered in `ToolRegistry` and has no profile key.
+
+**Finding kinds and catalogs (12d, §M.12, §J.3, §J.6).** `FINDING_KINDS` gains
+`nosql_injection`, `ldap_injection`, `xpath_injection`, `insecure_deserialization`,
+`graphql_issue` (**26 kinds, 25 mappable**); `_MODULE_KINDS` maps `nosqli`/`ldap`/
+`xpath`/`deser`/`graphql`, the five finding `type` strings (all GraphQL variants →
+`graphql_issue`) and title phrases are in `_TYPE_KINDS` / `_TITLE_KEYWORDS`
+module-less fallbacks. The three built-in catalogs gain the five additive rows:
+
+| catalog | control | kinds before → after |
+|---|---|---|
+| `eu_ai_act` | `Art.15` accuracy, robustness and cybersecurity | 17 → **22** |
+| `nist_ai_rmf` | `ME.2` evaluation for trustworthy characteristics | 17 → **22** |
+| `nist_ai_rmf` | `MG.1.3` responses to high-priority risks | 14 → **19** |
+| `iso_42001` | `8.3` operational risk treatment | 14 → **19** |
+
+Every new rationale is a first-draft mapping with the EU phase-in dates; the catalog
+version stays **`0.1-proposed`** (never bumped) and no other control gained a Phase 12
+kind.
+
+**Byte-identical check.** Unchanged — Phase 12 adds modules and proofs only and never
+changes existing detection: with `--agentic off` and `--compliance off` (and
+`--modules headers,crypto`) the reports stay normalized-identical to the historical
+baseline, and no `nosqli`/`ldap`/`deser`/`xpath`/`graphql` module or finding-type
+marker appears in either tree.
+
+**Enable it.** `--modules nosqli,ldap,deser,xpath,graphql` (or `--modules all`).
+In an agentic run the tools appear as `nosqli:get_inject` / `ldap:get_inject` /
+`xpath:get_inject` (read-only), `deser:post_probe` (state-changing — cards in the
+approval gate) and `graphql:query_probe` (read-only).
+
+**Tests.** `tests/test_{nosqli,ldap,deser,xpath,graphql}_scanner.py` (unit),
+`tests/test_{sqli_union_proof,ssti_config_proof}.py` (proofs),
+`agentic/tests/test_anti_hallucination_phase12.py` (gate extractors + the XPath
+ruling), `agentic/tests/test_phase12_wiring.py` (12a wiring),
+`tests/test_phase12c_crawler.py` (17), `agentic/tests/test_phase12c_planner.py` (9),
+`agentic/tests/test_phase12c_payloads.py` (25),
+`agentic/tests/test_payload_lookup_tool.py` (12),
+`agentic/tests/test_phase12_e2e.py` (6 loopback e2e: one detection per module plus a
+benign control), `compliance/tests/test_phase12_compliance.py` (38).
+
+**Limitations, stated up front (§M.0).** `nosqli`/`ldap`/`xpath` are GET-only (URL
+parameters and GET forms; POST/JSON bodies deferred) and error-based (plus the nosqli
+time/boolean-contrast paths); `deser` sends benign probes only (no gadget chain) and
+`graphql` is introspection/config-focused (introspection, depth, alias, batching,
+verbose errors — not a full query/mutation test suite); LDAP and XPath are error-based
+only; the crawler adds candidates but `main.py` does not fan new parameter guesses out
+to the native per-module job list; the planner guidance improves the prompt only.
+

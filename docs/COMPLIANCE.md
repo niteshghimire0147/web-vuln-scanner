@@ -108,11 +108,13 @@ python main.py --url https://target.example --compliance inhouse_policy \
 
 A finding's `type` field is not a stable vocabulary (the native modules put
 the title there), so a finding is classified into a **kind** from a closed
-17-kind vocabulary (`compliance/finding_kinds.py`), **module first**:
+26-kind vocabulary (`compliance/finding_kinds.py`), **module first**:
 
 | module | kind |
 |---|---|
 | `sqli` / `xss` / `ssrf` / `bac` / `auth` / `api` / `ai` | `sql_injection` / `xss` / `ssrf` / `access_control` / `authentication` / `api_security` / `ai_risk` |
+| `lfi` / `ssti` / `xxe` / `cmdi` | `lfi` / `ssti` / `xxe` / `command_injection` (Phase 8) |
+| `nosqli` / `ldap` / `xpath` / `deser` / `graphql` | `nosql_injection` / `ldap_injection` / `xpath_injection` / `insecure_deserialization` / `graphql_issue` (Phase 12) |
 | `headers` | `missing_security_header`; "Weak Content-Security-Policy…" → `weak_security_configuration`; "Information Disclosure via …" → `information_disclosure` |
 | `crypto` | `transport_security` (incl. both HSTS findings); "…Exposed in HTTP Response" → `secret_exposure`; insecure cookie / URL parameter → `weak_security_configuration` |
 | `info` | `information_disclosure` (always) |
@@ -129,15 +131,15 @@ What each built-in maps (an omitted kind falls back to `control_id: None` with
 
 | framework | control | finding kinds mapped |
 |---|---|---|
-| `eu_ai_act` | `Art.15` accuracy, robustness and cybersecurity | the 13 flaw / hardening / disclosure kinds: `sql_injection`, `xss`, `ssrf`, `access_control`, `authentication`, `api_security`, `ai_risk`, `missing_security_header`, `weak_security_configuration`, `transport_security`, `secret_exposure`, `information_disclosure`, `known_vulnerability` |
+| `eu_ai_act` | `Art.15` accuracy, robustness and cybersecurity | the 22 flaw / hardening / disclosure kinds: the 13 core kinds (`sql_injection`, `xss`, `ssrf`, `access_control`, `authentication`, `api_security`, `ai_risk`, `missing_security_header`, `weak_security_configuration`, `transport_security`, `secret_exposure`, `information_disclosure`, `known_vulnerability`) + the four Phase 8 injection kinds (`lfi`, `ssti`, `xxe`, `command_injection`) + the five Phase 12 kinds (`nosql_injection`, `ldap_injection`, `xpath_injection`, `insecure_deserialization`, `graphql_issue`) |
 | `eu_ai_act` | `Art.9` risk management system | `open_port`, `known_vulnerability` |
 | `eu_ai_act` | `Art.10`, `Art.11`, `Art.12`, `Art.14`, `Art.17` | *none* — not observable by a web scan (always `no_finding`, §5) |
-| `nist_ai_rmf` | `ME.2` evaluated for trustworthy characteristics | the 13 kinds above |
-| `nist_ai_rmf` | `MG.1.3` responses to high-priority risks | the 10 exploitable kinds (`sql_injection`, `xss`, `ssrf`, `access_control`, `authentication`, `api_security`, `ai_risk`, `transport_security`, `secret_exposure`, `known_vulnerability`) |
+| `nist_ai_rmf` | `ME.2` evaluated for trustworthy characteristics | the same 22 kinds as Art.15 |
+| `nist_ai_rmf` | `MG.1.3` responses to high-priority risks | the 19 exploitable kinds: the 10 core exploitable kinds (`sql_injection`, `xss`, `ssrf`, `access_control`, `authentication`, `api_security`, `ai_risk`, `transport_security`, `secret_exposure`, `known_vulnerability`) + the four Phase 8 kinds + the five Phase 12 kinds |
 | `nist_ai_rmf` | `GV.6` third-party / supply-chain risk | `known_vulnerability`, `service_version` |
 | `nist_ai_rmf` | `ME.3` tracking identified risks over time | `known_vulnerability`, `service_version` |
 | `nist_ai_rmf` | `MP.4` component risk mapping | *none* |
-| `iso_42001` | `8.3` AI risk treatment | the 10 exploitable kinds |
+| `iso_42001` | `8.3` AI risk treatment | the same 19 exploitable kinds as MG.1.3 |
 | `iso_42001` | `8.4` AI system impact assessment | `information_disclosure`, `secret_exposure` |
 | `iso_42001` | `9.1` monitoring, measurement, analysis and evaluation | `known_vulnerability`, `service_version` |
 | `iso_42001` | `6.1.2`, `6.1.4`, `9.2` | *none* |

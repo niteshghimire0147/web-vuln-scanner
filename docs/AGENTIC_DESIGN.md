@@ -2,7 +2,7 @@
 
 Status: **Phase 0 approved.** This file is the single source of truth. Later
 phases cite it (e.g. "per `docs/AGENTIC_DESIGN.md` §B") instead of re-deriving
-from the original brief. Scope of the current build: **Phases 0–8** (§I:
+from the original brief. Scope of the current build: **Phases 0–12** (§I:
 4a–4d implemented — Phase 4 complete; **§J: 5a–5c implemented and approved —
 Phase 5 complete** (§J.6 catalogs ship as `0.1-proposed` pending legal
 review); **§K: Phase 6 6a + 6b implemented, tagged `v2.1.3-agentic-phase6`**
@@ -10,7 +10,14 @@ review); **§K: Phase 6 6a + 6b implemented, tagged `v2.1.3-agentic-phase6`**
 **§L: Phase 8 8a–8d implemented and approved — Phase 8 complete** (four new
 native modules `lfi` / `ssti` / `xxe` / `cmdi`, the three payload-file
 extensions, four new finding kinds and the four additive catalog mappings;
-`docs/AGENTIC.md` §13.15, `docs/CLEANROOM.md` Phase 8 coverage)).
+`docs/AGENTIC.md` §13.15, `docs/CLEANROOM.md` Phase 8 coverage);
+**§M: Phase 12 12a–12d implemented — Phase 12 complete** (five detection-depth
+modules `nosqli` / `ldap` / `deser` / `xpath` / `graphql`, the SQLi UNION SELECT
+and SSTI `{{config}}` proofs, five gate extractors, the bounded crawler
+discovery sources, planner guidance, payload generation for seven modules,
+seven `PAYLOAD_DENY` deser markers, five new finding kinds and their additive
+catalog mappings; `docs/AGENTIC.md` §13.16, `docs/CLEANROOM.md` Phase 12
+coverage)).
 
 ## 0.1 Clean-room statement
 
@@ -444,6 +451,17 @@ in `main.py`. Phase 6 (§K): `tools/browser_tool` (the read-only Playwright
 gate class in `anti_hallucination`, `agentic/tests/test_browser_tool.py` and
 `tests/test_browser_byte_identical.py`, and the registry / profile / CLI
 wiring in `tool_registry`, `profile`, `config.yaml` and `main.py`.
+Phase 12 (§M): `modules/nosqli_scanner`, `modules/ldap_scanner`,
+`modules/deser_scanner`, `modules/xpath_scanner`, `modules/graphql_scanner` with
+`data/{nosqli,ldap,deser,xpath,graphql}.txt`, the UNION SELECT proof in
+`modules/sql_injection`, the `{{config}}` proof in `modules/ssti_scanner`, the
+five gate extractors in `agentic/anti_hallucination`, the bounded discovery
+sources in `modules/crawler`, the guidance + deeper context in
+`agentic/planner` / `agentic/orchestrator`, the extended
+`agentic/tools/awptf_scan_tool` payload generation, the local
+`agentic/tools/payload_lookup_tool` helper, the five finding kinds in
+`compliance/finding_kinds` (26 kinds / 25 mappable) and the additive catalog
+rows.
 No existing directory is reorganized; no existing schema, exit
 code, or report changes when the new features are off (with `--agentic` off,
 JSON and SARIF are byte-identical to the Phase 3 tag `v2.1.3-agentic-phase3`
@@ -2282,3 +2300,286 @@ not legal advice.
   `docs/CLEANROOM.md` Phase 8 coverage, this file (§L status, §L.1 status,
   §L.8), `README.md` (module table rows `lfi` / `ssti` / `xxe` / `cmdi`, the
   two payload-file lines in the file tree and Known Limitations).
+
+## M. Phase 12 — detection-depth modules, proofs and discovery (approved; 12a–12d implemented — Phase 12 complete)
+
+Phase 12 widens *detection depth* without widening the safety envelope: five new
+native + agentic detection modules (`nosqli`, `ldap`, `deser`, `xpath`, `graphql`),
+proof-of-exploitability metadata for two existing modules (`sqli` UNION SELECT DB
+metadata, `ssti` `{{config}}` field names), deterministic gate extractors for all of
+it, and — in 12c — a bounded crawler, planner guidance, LLM payload generation for the
+new modules and a local-only payload lookup helper.
+
+### M.0 Scope and safety rules (apply to every Phase 12 batch)
+
+* **Detection only.** No exploitation, no data extraction, no `/etc/shadow`, no file
+  writes, no command shells, no serialization gadget chains. Every module probe is a
+  malformed / made-up-class / arithmetic / metadata probe; every finding enters the
+  pipeline `suspected` at most (docs §0.6).
+* **No model calls in modules or gate extractors.** All five modules are deterministic
+  and the five Phase 12 gate extractors import no LLM client (pinned by
+  `agentic/tests/test_anti_hallucination_phase12.py`).
+* **GET-only parameter modules.** `nosqli`, `ldap`, `xpath` scan URL parameters and GET
+  forms only; `post_form` stays `state_changing` in `TOOL_ACTION_KINDS` /
+  `classify_action` and is never reached by the module code. `deser` POSTs benign probe
+  bodies (`post_probe`, `state_changing`); `graphql` sends read-only query probes
+  (`query_probe`, `read_only`).
+* **Bounded.** Every module has frozen per-parameter probe caps and payload caps; every
+  Phase 12c source has a hard candidate cap (M.9).
+* **Unchanged safety controls.** `PAYLOAD_DENY` is extended, never weakened (M.10);
+  approval gate, scope validation, budget caps, host policy and the evidence gate are
+  untouched.
+
+### M.1 `nosqli` — `modules/nosqli_scanner.py` (+ `data/nosqli.txt`)
+
+Three deterministic probes per parameter: error-based (`NOSQL_MARKERS` frozen
+`(engine, marker)` table), time-based (baseline → payload → repeat → control), and a
+boolean contrast (`{"$ne": ...}` payload vs the `{"$eq": ...}` control). The boolean
+contrast carries its measured delta bytes (`contrast_delta_bytes`,
+`contrast_threshold_bytes`) on the finding and is admitted at `suspected`. GET forms
+only; bounded probes per parameter.
+
+**Implementation status (12d):** `modules/nosqli_scanner.py` + `data/nosqli.txt`;
+unit tests `tests/test_nosqli_scanner.py`; loopback e2e
+`agentic/tests/test_phase12_e2e.py::test_nosqli_detection_end_to_end`; finding kind
+`nosql_injection` (`compliance/tests/test_phase12_compliance.py`).
+
+### M.2 `ldap` — `modules/ldap_scanner.py` (+ `data/ldap.txt`)
+
+A finding needs **both** an error signature from the frozen `(engine, marker)` table
+and a confirm string (the LFI marker-pair rule). Probes are hard-coded sandbox-style
+questions — no directory entry is read and no entry is written. GET forms only;
+bounded probes per parameter.
+
+**Implementation status (12d):** `modules/ldap_scanner.py` + `data/ldap.txt`; unit
+tests `tests/test_ldap_scanner.py`; loopback e2e
+`agentic/tests/test_phase12_e2e.py::test_ldap_detection_end_to_end`; finding kind
+`ldap_injection`.
+
+
+### M.3 `xpath` — `modules/xpath_scanner.py` (+ `data/xpath.txt`) and the 12c ruling
+
+The module's frozen rules (`match_xpath_marker`):
+
+* **engine-specific signature** (`XPATH_SPECIFIC_MARKERS`, e.g. `Invalid XPath`,
+  `XPathException`, `lxml.etree.XPathEvalError`) — a match in any response, with the
+  baseline and payload-reflection guards;
+* **generic marker** (`XPATH_GENERIC_MARKERS`: `XPath`, `Invalid expression`) — a match
+  only on an error response (`status >= 400`) whose body carries an XPath error-context
+  token (`XPATH_CONTEXT_MARKERS = ("XPath", "xpath")`).
+
+**12c ruling — Flag 1 resolved with option (b): the gate is aligned to the module.**
+An engine-specific signature on a 200 response **is** evidence (the application
+swallowed the error and answered 200 with the message), so `_extract_xpath` admits it
+on any status when the captured body carries the XPath error context; a generic marker
+keeps the module's stricter rule (status ≥ 400 + context). Both sides read the same
+frozen tables: `XPATH_CONTEXT_MARKERS` and the marker tables are imported from the
+module — the context tokens are the module's own table (an engine-specific signature
+already contains `XPath`, so the context check is satisfiable on 200; a generic marker
+without any XPath context is refused even on an error status). The earlier gate rule
+(refuse every marker on 200) created a native-finds / agentic-misses coverage gap; that
+gap is closed. `agentic/tests/test_anti_hallucination_phase12.py::
+test_xpath_module_and_gate_agree_on_every_frozen_marker` proves module filter and gate
+admit/refuse identically for every frozen marker × status {200, 403, 500}.
+
+**Implementation status (12d):** `modules/xpath_scanner.py` + `data/xpath.txt`; unit
+tests `tests/test_xpath_scanner.py`; loopback e2e
+`agentic/tests/test_phase12_e2e.py::test_xpath_detection_end_to_end` (an
+engine-specific signature on a **200** response, admitted); finding kind
+`xpath_injection`.
+
+### M.4 `deser` — `modules/deser_scanner.py` (+ `data/deser.txt`)
+
+Benign probes only: malformed or made-up-class serialized objects for Java, Python
+pickle, PHP serialize, YAML and JSON type hints — never a gadget chain. Each probe run
+sends a harmless baseline first and applies the frozen engine-marker table
+(`match_deser_marker`); a response identical to the baseline is ignored. Built-in
+probes plus the payload lines (`data/deser.txt` or `-w`), capped at `MAX_PROBES`.
+`post_probe` is `state_changing` in the policy table.
+
+**Implementation status (12d):** `modules/deser_scanner.py` + `data/deser.txt`; unit
+tests `tests/test_deser_scanner.py`; loopback e2e
+`agentic/tests/test_phase12_e2e.py::test_deser_detection_end_to_end`; finding kind
+`insecure_deserialization`.
+
+### M.5 `graphql` — `modules/graphql_scanner.py` (+ `data/graphql.txt`)
+
+Endpoint discovery over the frozen `GRAPHQL_PATHS`; per endpoint the read-only probes:
+introspection enabled (INFORMATIONAL finding), depth, alias, batching abuse and verbose
+error disclosure. `graphql` is `read_only` (`query_probe`). The `graphql` gate extractor
+(`_extract_graphql`) recognises introspection / depth / alias / batch / error-disclosure
+claims; `_extract_nosqli`, `_extract_ldap`, `_extract_deser` and `_extract_xpath` are the
+other four deterministic claim parsers added in 12b — no LLM import in any of them, and
+`EXTRACTORS` in the gate lists all five (pinned by
+`agentic/tests/test_anti_hallucination.py`).
+
+**Implementation status (12d):** `modules/graphql_scanner.py` + `data/graphql.txt`;
+unit tests `tests/test_graphql_scanner.py`; loopback e2e
+`agentic/tests/test_phase12_e2e.py::test_graphql_detection_end_to_end` (introspection
++ depth claims admitted); finding kind `graphql_issue` (every GraphQL finding type).
+
+
+### M.6 SQLi UNION SELECT DB-metadata proof — `modules/sql_injection.py` (12b)
+
+After an error-based or time-based candidate the module sends the bounded
+`UNION_PROBES` (UNION SELECT of DB version / metadata expressions) and matches the
+response against `DB_VERSION_PATTERNS` (`match_db_version`). A match sets
+`proof = "union_select_metadata"` plus the matched version string. The gate's
+`_extract_sqli` extension admits that proof only when the recorded evidence holds a DB
+version string verbatim — DB metadata only, never table data. The committed
+`agentic/tests/test_payload_generation.py` request-count assertion was updated
+mechanically (1 request → `1 + len(UNION_PROBES)`).
+
+**Implementation status (12d):** tests `tests/test_sqli_union_proof.py`; gate
+extension covered by `agentic/tests/test_anti_hallucination_phase12.py`.
+
+### M.7 SSTI `{{config}}` field-name proof — `modules/ssti_scanner.py` (12b)
+
+After the arithmetic proof the module sends the bounded engine-specific `CONFIG_PROBES`
+and parses `config_fields()` out of the response — field **names** only; values are
+never stored (`redact_config_values`, `_RedactedResponse`). A match sets
+`proof = "ssti_config_access"`. The gate's `_extract_ssti_config` verifies the field
+names against the redacted evidence and carries a secret-shaped guard: evidence that
+looks like an extracted secret refuses the finding instead of admitting it. The
+committed `tests/test_ssti_scanner.py` probe-sequence assertion was updated mechanically
+(the config probes follow the arithmetic probes).
+
+**Implementation status (12d):** tests `tests/test_ssti_config_proof.py`; gate
+extension covered by `agentic/tests/test_anti_hallucination_phase12.py`.
+
+### M.8 Planner guidance and deeper bounded context — `agentic/planner.py` (12c)
+
+The static system prompt (`_SYSTEM_PROMPT = _SYSTEM_PROMPT + _ATTACK_TYPE_GUIDE`) gains:
+
+* **Attack-type suggestions** per asset type (login form, JSON API, XML endpoint, file
+  upload, URL parameter, `file=`/`path=` URLs, `.json` endpoints, `?search=`/`?q=`) —
+  each lists native module tools only, and only tools in TOOL CATALOG may be chosen;
+* **Chain discovery** follow-ups after a finding (SQLi → automatic UNION SELECT proof
+  + similar-named parameters; LFI → additional file paths, proof only, never
+  `/etc/shadow`; SSTI → automatic `{{config}}` proof; any finding → similar-named
+  parameters; NoSQLi → `$` operator variants) — still detection probes only;
+* **Coverage-driven next step** — pick UNTRIED attack types appropriate to the asset
+  rather than repeating a tool already run there;
+* **Goal decomposition** — 5–10 steps per iteration when the budget allows, spanning
+  several distinct attack types (the remaining-`max_steps` validation is unchanged).
+
+Deeper context: the orchestrator's `_planner_evidence()` now also carries the run's
+`evidence_refs` (last `EVIDENCE_REFS_MAX` = 10) and `finding_types` (distinct types seen
+so far, `FINDING_TYPES_MAX` = 20). `planner_deep_context()` re-bounds both (dedupe,
+120-char clip, caps) and hoists them to the top of the **untrusted** TARGET DATA block
+next to `findings_by_module`; they are never placed in the trusted instruction text.
+Coverage summary, `findings_by_module` (module results) and the admitted-finding rows
+were already in the untrusted block and are unchanged.
+
+
+### M.9 Bounded crawler discovery sources — `modules/crawler.py` (12c)
+
+After the page crawl, `WebCrawler.crawl()` runs the bounded discovery sources and adds
+their candidates to the returned URL set (`discovery()` exposes the per-source lists;
+`discover=False` switches discovery off):
+
+| Source | Rule | Cap |
+| --- | --- | --- |
+| `robots` | `Disallow:` lines (wildcards / `$` / blanks skipped; `Allow` not added) | 20 |
+| `sitemap` | `<loc>` entries of the robots `Sitemap:` URL (same-origin only) or `/sitemap.xml` | 50 |
+| `js` | path hints `/api/ /v1/ /v2/ /rest/ /graphql` in same-origin `<script src>` bundles | 30 URLs, ≤ 8 bundles, ≤ 200 000 chars each |
+| `comments` | path-like tokens inside HTML comments | 20 |
+| `link_header` | `<url>` targets of `Link:` response headers | 10 |
+| `error_page_refs` | path mentions in a crawled 404 page body | 10 |
+| `numeric_patterns` | `/123` path segments recorded as `/{id}` patterns (not fetchable, not added to the URL set) | 20 |
+
+Candidates are same-origin only, never session-terminating (the v2.1.1 logout guard),
+never a URL that was already crawled, and never listed twice: a candidate lands in the
+first source that finds it and is then suppressed everywhere else. Hidden form-field
+names (cap 40) plus `COMMON_PARAMS` (`id, file, path, name, search, query, url,
+redirect, next, cmd, exec, debug, test, user, admin, token, key`) are offered by
+`candidate_params()`; URL query parameters continue to come from `extract_url_params()`.
+**Rate limits:** every discovery fetch (robots.txt, sitemap.xml, JS bundles) goes
+through the crawler's `session`, which `main.py` wraps with
+`core.rate_limit_manager.guard_session` — the per-host RateLimitManager and network
+monitor govern them like every other scanner request (pinned by
+`tests/test_phase12c_crawler.py::test_discovery_requests_flow_through_the_guarded_session`).
+No discovery source crawls recursively: one fetch per source, hard caps on candidates.
+12c does not change `main.py`'s module fan-out: the candidate params are exposed by
+the crawler for callers (and the discovered URLs join the URL set modules receive),
+not injected into the native per-module job list as new parameter guesses.
+
+### M.10 LLM payload generation for the Phase 12 modules — `agentic/tools/awptf_scan_tool.py` (12c)
+
+* `PAYLOAD_MODULES = ("sqli", "xss", "nosqli", "ldap", "deser", "xpath", "graphql")`.
+* `PAYLOAD_ACTION_KINDS` pins the one action kind per payload module: `get_inject` for
+  sqli/xss/nosqli/ldap/xpath, `post_probe` for deser, `query_probe` for graphql.
+  `validate_inputs` accepts `inputs['payloads']` only for a module in `PAYLOAD_MODULES`
+  on its own payload action kind.
+* `run()`: the `scan_url_params()` step is now taken only when the module has it
+  (`nosqli`/`ldap`/`xpath` and the older GET-injection modules do; `deser` and
+  `graphql` do not). For `deser`/`graphql` the step payloads reach the module through
+  `custom_payloads`: deser POSTs them as serialized probe bodies, graphql uses them as
+  the query probe text — `scan()` already handles both.
+* `PAYLOAD_DENY` is extended from 13 to 19 markers (matched case-insensitively against
+  the lower-cased payload) with the deser gadget / exploit-framework markers:
+  `!!python/object/apply`, `ro0ab` (Java serialization stream magic `rO0AB`),
+  `ysoserial`, `commonscollections`, `invokertransformer`, `templatesimpl`. The original
+  13 markers are unchanged and still blocked.
+* Bounds unchanged: at most 5 payloads per step, each ≤ 120 printable single-line chars.
+* Committed tests updated — three `PAYLOAD_MODULES` pins: the Phase 8
+  `agentic/tests/test_phase8_wiring.py::test_payload_modules_are_unchanged`, the Phase 8b
+  `agentic/tests/test_phase8b_wiring.py::test_payload_modules_are_unchanged` and the 12a
+  `agentic/tests/test_phase12_wiring.py::test_payload_modules_are_unchanged_in_12a` now
+  expect the seven-module tuple. New coverage: `agentic/tests/test_phase12c_payloads.py`.
+
+
+### M.11 Local-only payload lookup helper — `agentic/tools/payload_lookup_tool.py` (12c, optional)
+
+`lookup_payloads(category, max_results=20, directory=None)` reads
+`<dir>/<category>.txt` from an operator-configured **local** directory
+(`PAYLOAD_LOOKUP_DIR` env var or the `payload_lookup_dir` argument) for the categories
+`sqli, xss, nosqli, ldap, deser, xpath, graphql`. Read-only local file access only —
+no HTTP, no DNS, no session, no live internet lookup. Blank / `#`-comment lines are
+skipped, every line is filtered through `PAYLOAD_DENY` (an exploit-class line is never
+returned), de-duplicated, clipped to 200 chars and capped at 100 results (20 by
+default). A missing directory, missing file, unknown category or malformed argument
+returns `[]` — the helper never raises. `PayloadLookupTool.run()` returns no findings
+and no evidence; its audit is the `ToolResult.meta` record (category, count, payloads,
+`dir_configured`) plus one `payload_lookup` record appended to the run's coverage
+ledger. The policy pair `("payload_lookup", "lookup")` is reserved as `read_only`
+(`agentic/classify_action.py` + `TOOL_ACTION_KINDS`); the tool is **not** registered in
+`ToolRegistry` and has no profile key in this batch.
+
+### M.12 Status
+
+* **12a — done (approved).** Five detection modules `modules/nosqli_scanner.py`,
+  `modules/ldap_scanner.py`, `modules/deser_scanner.py`, `modules/xpath_scanner.py`,
+  `modules/graphql_scanner.py` with `data/{nosqli,ldap,deser,xpath,graphql}.txt`;
+  `MODULE_SPECS` + `TOOL_ACTION_KINDS` + `classify_action` rows; `main.py`
+  registration + `config.yaml`; `agentic/tests/test_phase12_wiring.py`; module tests
+  `tests/test_{nosqli,ldap,deser,xpath,graphql}_scanner.py`.
+* **12b — done (approved).** SQLi UNION SELECT proof (M.6), SSTI `{{config}}` proof
+  (M.7), five gate extractors + the SQLi / SSTI proof extensions (M.5), `nosqli`
+  boolean-contrast fields; tests `tests/test_sqli_union_proof.py`,
+  `tests/test_ssti_config_proof.py`, `agentic/tests/test_anti_hallucination_phase12.py`;
+  mechanically updated committed tests `agentic/tests/test_anti_hallucination.py`
+  (EXTRACTORS), `tests/test_ssti_scanner.py` (probe sequence),
+  `agentic/tests/test_payload_generation.py` (request count).
+* **12c — done (this batch).** XPath gate/module ruling (M.3, option b); crawler
+  discovery sources (M.9); planner guidance + deeper context (M.8); payload generation
+  extension + `PAYLOAD_DENY` deser markers (M.10); local `payload_lookup` helper
+  (M.11); tests `tests/test_phase12c_crawler.py`,
+  `agentic/tests/test_phase12c_planner.py`,
+  `agentic/tests/test_phase12c_payloads.py`,
+  `agentic/tests/test_payload_lookup_tool.py`; 12b gate tests updated for the ruling
+  (`agentic/tests/test_anti_hallucination_phase12.py`); the three `PAYLOAD_MODULES`
+  pins updated (M.10).
+* **12d — done (this batch).** `compliance/finding_kinds.py` gains the five kinds
+  (26 kinds / 25 mappable: `nosql_injection`, `ldap_injection`, `xpath_injection`,
+  `insecure_deserialization`, `graphql_issue`) with the module, type and title
+  dispatch; the three catalogs gain the five additive rows (**Art.15 17 → 22**,
+  **ME.2 17 → 22**, **MG.1.3 14 → 19**, **ISO 8.3 14 → 19**; version stays
+  `0.1-proposed`); loopback e2e `agentic/tests/test_phase12_e2e.py` (one detection
+  per module plus a benign control); `compliance/tests/test_phase12_compliance.py`;
+  the compliance count pins updated (`test_finding_kinds.py` 26 / 25,
+  `test_phase8_compliance.py` 26 / 25 + `EXPECTED_COUNTS`, `test_builtin_catalogs.py`
+  Art.15 22); `docs/AGENTIC.md` §13.16, `docs/CLEANROOM.md` Phase 12 coverage,
+  `docs/COMPLIANCE.md` kind count, `README.md` (19 modules, test counts, Known
+  Limitations); full-suite run, flake8 gate, bandit on the changed files and the
+  byte-identical check. Tag `v2.1.3-agentic-phase12` left to the operator.

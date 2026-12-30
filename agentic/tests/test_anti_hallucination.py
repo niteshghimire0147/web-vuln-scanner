@@ -132,6 +132,7 @@ def test_an_admitted_result_is_never_confirmed(tmp_path):
     assert set(EXTRACTORS) == {"sqli", "xss", "header", "crypto", "info", "nmap",
                                "subdomains", "server_analysis", "vuln_lookup",
                                "browser", "lfi", "ssti", "xxe", "command_injection",
+                               "nosqli", "ldap", "deser", "xpath", "graphql",
                                "generic"}
 
 

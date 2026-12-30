@@ -209,6 +209,36 @@ controls:
           system's server; a cybersecurity failure under Art. 15(5).
           Enforceable for high-risk Annex III systems from 2026-08-02
           (Annex I: 2027-08-02).
+      - type: nosql_injection
+        rationale: >-
+          NoSQL injection lets an attacker alter the system's query logic through
+          operator payloads; a cybersecurity weakness under Art. 15(5).
+          Enforceable for high-risk Annex III systems from 2026-08-02
+          (Annex I: 2027-08-02).
+      - type: ldap_injection
+        rationale: >-
+          LDAP injection lets an attacker alter a directory query built from
+          unvalidated input; a cybersecurity weakness under Art. 15(5).
+          Enforceable for high-risk Annex III systems from 2026-08-02
+          (Annex I: 2027-08-02).
+      - type: xpath_injection
+        rationale: >-
+          XPath injection lets an attacker alter the system's XML query
+          expressions and read other document nodes; an exploitable vulnerability
+          under Art. 15(5). Enforceable for high-risk Annex III systems from
+          2026-08-02 (Annex I: 2027-08-02).
+      - type: insecure_deserialization
+        rationale: >-
+          Insecure deserialization of untrusted input lets an attacker run code
+          on the system's server; a cybersecurity failure under Art. 15(5).
+          Enforceable for high-risk Annex III systems from 2026-08-02
+          (Annex I: 2027-08-02).
+      - type: graphql_issue
+        rationale: >-
+          An exposed or misconfigured GraphQL interface (introspection, unbounded
+          depth, alias or batching abuse, verbose errors) is a cybersecurity
+          weakness of the system's interfaces under Art. 15(5). Enforceable for
+          high-risk Annex III systems from 2026-08-02 (Annex I: 2027-08-02).
 
   - id: Art.17
     title: "Quality management system"

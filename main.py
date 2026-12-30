@@ -35,6 +35,11 @@ from modules.lfi_scanner            import LfiScanner
 from modules.ssti_scanner           import SstiScanner
 from modules.xxe_scanner            import XxeScanner
 from modules.cmdi_scanner           import CmdiScanner
+from modules.nosqli_scanner         import NosqliScanner
+from modules.ldap_scanner           import LdapScanner
+from modules.deser_scanner          import DeserScanner
+from modules.xpath_scanner          import XpathScanner
+from modules.graphql_scanner        import GraphqlScanner
 from modules.info_disclosure        import InfoDisclosureScanner
 from modules.false_positive_filter  import FalsePositiveFilter
 from modules.broken_access_control  import BrokenAccessControlScanner
@@ -139,6 +144,11 @@ ALL_MODULES = [
     "ssti",
     "xxe",
     "cmdi",
+    "nosqli",
+    "ldap",
+    "deser",
+    "xpath",
+    "graphql",
 ]
 
 MODULE_LABELS = {
@@ -156,6 +166,11 @@ MODULE_LABELS = {
     "ssti":    "Server-Side Template Injection (A03:2021)",
     "xxe":     "XML External Entity Injection (A05:2021)",
     "cmdi":    "Command Injection (A03:2021)",
+    "nosqli":  "NoSQL Injection (A03:2021)",
+    "ldap":    "LDAP Injection (A03:2021)",
+    "deser":   "Insecure Deserialization (A08:2021)",
+    "xpath":   "XPath Injection (A03:2021)",
+    "graphql": "GraphQL Testing (API8:2023)",
 }
 
 def _tag(findings: list, module: str) -> list:
@@ -364,6 +379,11 @@ def run_scan(args: argparse.Namespace, collect: bool = False):
     _ssti_payloads = resolve_payloads(w, "ssti")
     _xxe_payloads  = resolve_payloads(w, "xxe")
     _cmdi_payloads = resolve_payloads(w, "cmdi")
+    _nosqli_payloads  = resolve_payloads(w, "nosqli")
+    _ldap_payloads    = resolve_payloads(w, "ldap")
+    _deser_payloads   = resolve_payloads(w, "deser")
+    _xpath_payloads   = resolve_payloads(w, "xpath")
+    _graphql_payloads = resolve_payloads(w, "graphql")
 
     module_errors: dict = {}
     module_stats:  dict = {}
@@ -408,8 +428,10 @@ def run_scan(args: argparse.Namespace, collect: bool = False):
     # ── Phase 2: crawler (feeds SQLi, XSS, BAC, SSRF; crypto reuses its URLs) ──
     forms      = []
     url_params = []
+    urls       = []
     needs_crawl = any(m in args.modules
-                      for m in ("sqli", "xss", "bac", "ssrf", "lfi", "ssti", "xxe"))
+                      for m in ("sqli", "xss", "bac", "ssrf", "lfi", "ssti", "xxe",
+                                "nosqli", "ldap", "deser", "xpath"))
     if needs_crawl:
         print(f"{C_CYAN}[2/3] Crawler...{C_RESET}", file=sys.stderr)
         crawler = WebCrawler(
@@ -470,6 +492,38 @@ def run_scan(args: argparse.Namespace, collect: bool = False):
         sc.scan_url_params(url_params)
         return sc.findings
 
+    def _nosqli(s):
+        sc = NosqliScanner(**opts(s), custom_payloads=_nosqli_payloads)
+        sc.scan()
+        sc.scan_forms(forms)
+        sc.scan_url_params(url_params)
+        return sc.findings
+
+    def _ldap(s):
+        sc = LdapScanner(**opts(s), custom_payloads=_ldap_payloads)
+        sc.scan()
+        sc.scan_forms(forms)
+        sc.scan_url_params(url_params)
+        return sc.findings
+
+    def _deser(s):
+        sc = DeserScanner(**opts(s), custom_payloads=_deser_payloads)
+        sc.scan()
+        sc.scan_urls(urls)
+        return sc.findings
+
+    def _xpath(s):
+        sc = XpathScanner(**opts(s), custom_payloads=_xpath_payloads)
+        sc.scan()
+        sc.scan_forms(forms)
+        sc.scan_url_params(url_params)
+        return sc.findings
+
+    def _graphql(s):
+        sc = GraphqlScanner(**opts(s), custom_payloads=_graphql_payloads)
+        sc.scan()
+        return sc.findings
+
     def _params(cls, **extra):
         def job(s):
             sc = cls(**opts(s), **extra)
@@ -490,6 +544,16 @@ def run_scan(args: argparse.Namespace, collect: bool = False):
         phase3["xxe"] = _xxe
     if "cmdi" in args.modules:
         phase3["cmdi"] = _cmdi
+    if "nosqli" in args.modules:
+        phase3["nosqli"] = _nosqli
+    if "ldap" in args.modules:
+        phase3["ldap"] = _ldap
+    if "deser" in args.modules:
+        phase3["deser"] = _deser
+    if "xpath" in args.modules:
+        phase3["xpath"] = _xpath
+    if "graphql" in args.modules:
+        phase3["graphql"] = _graphql
     if url_params:
         if "bac" in args.modules:
             phase3["bac:params"] = _params(BrokenAccessControlScanner)

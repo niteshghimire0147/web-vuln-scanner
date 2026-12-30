@@ -63,6 +63,15 @@ TOOL_ACTION_KINDS: Dict[str, Tuple[str, ...]] = {
     "ssti":       ("get_inject", "post_form"),
     "xxe":        ("get_inject", "post_form"),
     "cmdi":       ("get_inject", "post_form"),
+    # Phase 12 (§M): detection-depth modules (detection only).
+    "nosqli":     ("get_inject", "post_form"),
+    "ldap":       ("get_inject", "post_form"),
+    "xpath":      ("get_inject", "post_form"),
+    "deser":      ("post_probe",),
+    "graphql":    ("query_probe",),
+    # Phase 12c (§M.11): optional local payload-list lookup helper (not registered in
+    # ToolRegistry in this batch) — read-only policy pair, local files only.
+    "payload_lookup": ("lookup",),
 }
 
 _TOOL_DESCRIPTIONS: Dict[str, str] = {
@@ -98,6 +107,17 @@ _TOOL_DESCRIPTIONS: Dict[str, str] = {
     "cmdi": ("OS command injection — output markers (uid=/gid=/groups=) and timing "
              "probes (sleep / ping) over URL parameters and GET forms — uses built-in "
              "payloads from data/cmdi.txt; custom payloads not supported in this release"),
+    "nosqli": ("NoSQL injection — operator payloads ($ne/$gt/$regex/$where/$exists/$in), "
+               "$where timing probes and a $ne/$eq boolean contrast over URL parameters "
+               "and GET forms (detection only)"),
+    "ldap": ("LDAP injection — filter metacharacter payloads with an error-marker pair "
+             "over URL parameters and GET forms (detection only)"),
+    "deser": ("insecure deserialization — benign malformed / made-up-class bodies for "
+              "Java, Python pickle, PHP serialize, YAML and JSON type hints (detection only)"),
+    "xpath": ("XPath injection — XPath syntax payloads with frozen error markers over "
+              "URL parameters and GET forms (detection only)"),
+    "graphql": ("GraphQL testing — endpoint discovery, introspection, query depth / alias "
+                "/ batching abuse and verbose error disclosure (all informational)"),
 }
 
 

@@ -74,7 +74,9 @@ def test_module_specs_entries_are_registered_with_state_changing():
 
 
 def test_payload_modules_are_unchanged():
-    assert PAYLOAD_MODULES == ("sqli", "xss")
+    # Phase 12c (§M.10): the tuple gained the five Phase 12 detection-depth modules
+    # (sqli/xss unchanged); see agentic/tests/test_phase12c_payloads.py.
+    assert PAYLOAD_MODULES == ("sqli", "xss", "nosqli", "ldap", "deser", "xpath", "graphql")
 
 
 def test_get_inject_accepts_a_url_without_payloads():

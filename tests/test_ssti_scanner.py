@@ -19,8 +19,8 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(__file__)))
 import requests
 import responses as rmock
 
-from modules.ssti_scanner import (DEFAULT_PAYLOADS, MAX_PAYLOADS, SstiScanner,
-                                  result_in, ssti_probes)
+from modules.ssti_scanner import (CONFIG_PROBES, DEFAULT_PAYLOADS, MAX_PAYLOADS,
+                                  SstiScanner, result_in, ssti_probes)
 
 TARGET = "http://ssti.local"
 PRODUCT = re.compile(r"(\d+)\s*\*\s*(\d+)")
@@ -103,7 +103,8 @@ def test_both_the_primary_and_the_cross_check_are_sent():
     s = make_scanner(custom_payloads=["{{7*7}}"])
     s.scan_url_params(_url_param())
     values = [_param(c.request) for c in rmock.calls]
-    assert values == ["1", "{{7*7}}", "{{7*6}}"]
+    # The arithmetic proof first; after it succeeds the bounded §M.7 config probes follow.
+    assert values == ["1", "{{7*7}}", "{{7*6}}", *CONFIG_PROBES]
 
 
 # ── False-positive guards ────────────────────────────────────────────────────

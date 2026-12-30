@@ -7,7 +7,7 @@
 [![Python](https://img.shields.io/badge/Python-3.10%2B-blue?logo=python)](https://python.org)
 [![OWASP](https://img.shields.io/badge/OWASP-Top%2010%20%7C%20API%20%7C%20AI-red)](https://owasp.org)
 [![MITRE ATT&CK](https://img.shields.io/badge/MITRE-ATT%26CK%20Mapped-orange)](https://attack.mitre.org)
-[![Tests](https://img.shields.io/badge/Tests-1812%20passing%2C%205%20skipped-brightgreen)]()
+[![Tests](https://img.shields.io/badge/Tests-2134%20passing%2C%205%20skipped-brightgreen)]()
 [![License](https://img.shields.io/badge/License-MIT-green)](LICENSE)
 [![Authorized Use Only](https://img.shields.io/badge/Use-Authorized%20Testing%20Only-yellow)]()
 
@@ -184,12 +184,16 @@ Each chain is mapped to MITRE ATT&CK tactics and OWASP categories. The `core/att
 | `xss` | A03: Injection | Reflected XSS, payload injection, reflection validation |
 | `ssti` | A03: Injection | Server-side template injection: arithmetic probe plus a second-probe cross-check |
 | `cmdi` | A03: Injection | OS command injection: `id`-output markers, and timing probes measured against a baseline, repeated, with a fast control |
+| `ldap` | A03: Injection | LDAP injection over URL parameters and GET forms — frozen engine marker **pair** (signature + confirm string) |
+| `nosqli` | A03: Injection | NoSQL injection: `$ne`/`$gt`/`$regex`/`$where`/`$exists`/`$in` operator probes, `$where` timing probes and a `$ne`/`$eq` boolean contrast |
+| `xpath` | A03: Injection | XPath injection over URL parameters and GET forms — frozen engine-specific error signatures (a 200 response counts) |
 | `headers` | A05: Security Misconfiguration | Missing security headers (CSP, HSTS, X-Frame-Options, XCTO) |
 | `xxe` | A05: Security Misconfiguration | XML external entity injection (in-band file read, query-parameter XML only) |
 | `auth` | A07: Identification & Authentication Failures | Default credentials through the real login form, missing lockout, unsigned or weakly signed JWTs, short session tokens |
+| `deser` | A08: Software & Data Integrity Failures | Insecure deserialization: benign malformed / made-up-class serialized bodies (Java, pickle, PHP, YAML, JSON type hints) — no gadget chain |
 | `ssrf` | A10: Server-Side Request Forgery | Cloud metadata abuse, loopback, URL injection |
 
-**Not covered:** A04 Insecure Design, A06 Vulnerable Components, A08 Software & Data Integrity Failures and A09 Logging & Monitoring Failures have no dedicated module. (A06 version leakage is partially surfaced by `headers`/`info` as information disclosure.)
+**Not covered:** A04 Insecure Design and A09 Logging & Monitoring Failures have no dedicated module. (A06 version leakage is partially surfaced by `headers`/`info` as information disclosure; A08 is partially covered by `deser`.)
 
 ---
 
@@ -204,7 +208,7 @@ Each chain is mapped to MITRE ATT&CK tactics and OWASP categories. The `core/att
 | API5: Broken Function Level Authorization | Admin functions that answer a GET (state-changing methods are never sent) |
 | API6: Unrestricted Access to Business Flows | *Not implemented* |
 | API7: SSRF | Covered by the `ssrf` module |
-| API8: Security Misconfiguration | CORS misconfig, debug exposure |
+| API8: Security Misconfiguration | CORS misconfig, debug exposure; GraphQL introspection / depth / alias / batching / verbose errors (`graphql` module) |
 | API9: Improper Inventory Management | Shadow / deprecated API discovery |
 | API10: Unsafe API Consumption | *Not implemented* |
 
@@ -443,9 +447,10 @@ web-vuln-scanner/
 │   ├── xss.txt                   XSS payloads with reflection marker
 │   ├── ssrf.txt                  SSRF probe targets (loopback + cloud metadata)
 │   ├── lfi / cmdi / ssti / xxe   Payload files of the lfi / cmdi / ssti / xxe modules (Phase 8)
+│   ├── nosqli / ldap / deser / xpath / graphql   Payload files of the five Phase 12 modules
 │   └── bac / auth / paths        Appended to the hardcoded lists of bac / auth / info
 │
-├── tests/                        pytest suite (1812 tests) with HTTP mocking
+├── tests/                        pytest suite (2139 tests) with HTTP mocking
 ├── .github/workflows/ci.yml      CI: tests (Py 3.10–3.13), bandit, Docker build
 ├── pyproject.toml                Packaging + pytest/coverage/bandit/mypy config
 ├── Dockerfile                    Container image (non-root)
@@ -695,8 +700,13 @@ python main.py -u https://staging.app.com --json --fail-on medium
 |---|---|---|
 | `headers` | A05:2021 | Missing CSP, HSTS, X-Frame-Options, X-Content-Type-Options, Referrer-Policy |
 | `info` | A05:2021 | 25+ sensitive path probes, stack trace and verbose error detection |
-| `sqli` | A03:2021 | Error-based (18 database-specific signatures) + time-based blind (baseline, repeat and control request) |
+| `sqli` | A03:2021 | Error-based (18 database-specific signatures) + time-based blind (baseline, repeat and control request) + a bounded UNION SELECT DB-metadata proof |
 | `xss` | A03:2021 | Reflected XSS, 8 payload variants, unescaped reflection validation |
+| `ldap` | A03:2021 | LDAP injection over URL parameters and GET forms (frozen engine marker pair: signature + confirm string) |
+| `nosqli` | A03:2021 | NoSQL operator probes (`$ne`/`$gt`/`$regex`/`$where`/`$exists`/`$in`), `$where` timing, `$ne`/`$eq` boolean contrast |
+| `xpath` | A03:2021 | XPath injection over URL parameters and GET forms (frozen engine-specific signatures; a 200 response is evidence) |
+| `deser` | A08:2021 | Insecure deserialization: benign malformed / made-up-class probes (Java, pickle, PHP, YAML, JSON type hints) POSTed after a baseline |
+| `graphql` | API8:2023 | GraphQL endpoint discovery + read-only introspection, depth, alias, batching and verbose-error probes |
 | `bac` | A01:2021 | IDOR, path traversal, forced browsing, HTTP verb tampering |
 | `crypto` | A02:2021 | Plaintext HTTP transmission, cookie flag analysis, absent HSTS |
 | `auth` | A07:2021 | Default credentials, missing lockout, unsigned JWTs, common HMAC secrets (checked offline), session-token entropy |
@@ -708,20 +718,25 @@ python main.py -u https://staging.app.com --json --fail-on medium
 
 ## Payload System
 
-The `sqli`, `xss` and `ssrf` modules load payloads from a matching file in `data/` — no configuration required. The other modules use built-in lists.
+The `sqli`, `xss`, `ssrf`, `nosqli`, `ldap`, `deser`, `xpath` and `graphql` modules load payloads from a matching file in `data/` — no configuration required. The other modules use built-in lists.
 
 | Module | Default file | Contents |
 |---|---|---|
 | `sqli` | `data/sqli.txt` | Error-based, time-based blind, union-based payloads |
 | `xss` | `data/xss.txt` | Reflected XSS payloads with embedded reflection marker |
 | `ssrf` | `data/ssrf.txt` | Loopback, IPv6, cloud metadata probe URLs |
+| `nosqli` | `data/nosqli.txt` | NoSQL operator and `$where` probe payloads |
+| `ldap` | `data/ldap.txt` | LDAP filter metacharacter payloads |
+| `deser` | `data/deser.txt` | Benign malformed serialized probe bodies (no gadget chain) |
+| `xpath` | `data/xpath.txt` | XPath syntax payloads |
+| `graphql` | `data/graphql.txt` | GraphQL introspection / malformed / depth / alias / batch query probes |
 
 At most 12 error-based and 12 time-based SQLi payloads are sent per target. A custom list without a
 time-based payload (`SLEEP`, `WAITFOR`, ...) turns the time-based check off.
 
 ### Custom Payloads (`-w`)
 
-The `-w` / `--wordlist` flag overrides the default `data/` files for `sqli`, `xss` and `ssrf`:
+The `-w` / `--wordlist` flag overrides the default `data/` files for `sqli`, `xss`, `ssrf` and the five Phase 12 modules (`nosqli`, `ldap`, `deser`, `xpath`, `graphql`):
 
 ```bash
 # Single literal payload (no file needed)
@@ -839,7 +854,7 @@ python main.py -u http://target.com -o myreport --json --markdown
 ## 🧪 Testing
 
 ```
-1812 passed, 5 skipped   (scanner)  ·  429 passed, 2 skipped (web console back end)  ·  160 passed (web console front end)
+2134 passed, 5 skipped   (scanner)  ·  429 passed, 2 skipped (web console back end)  ·  160 passed (web console front end)
 Coverage: 86% of the scanner, statements and branches (pytest --cov)
 ```
 
@@ -1117,7 +1132,12 @@ See its README and `docs/SECURITY.md`.
 | Measured accuracy | v2.1.2 and v2.1.3 have not been re-run on DVWA or the production site, so their precision and recall are unknown |
 | Console | Pinned to scanner v2.1.3; login throttling is per client address, so guessing spread over many addresses is not stopped; an access token stays valid up to 15 minutes after logout; the session cookie appears in the scanner's argv while a scan runs |
 | BAC / BOLA confirmation | `bac` IDOR/forced-browsing/verb-tampering and `api` BOLA stay `suspected`: a `confirmed` verdict needs sensitive-content-marker extraction (BAC) or a second identity/baseline (BOLA), both out of scope this release. Reported honestly rather than inflated to `confirmed` |
-| Payload files | `data/lfi.txt`, `cmdi.txt`, `ssti.txt`, `xxe.txt` are the payload files of the `lfi` / `cmdi` / `ssti` / `xxe` modules; `data/bac.txt`, `auth.txt`, `paths.txt` are appended to the hardcoded lists of `bac` / `auth` / `info` (the hardcoded lists stay authoritative; `robots.txt` / `sitemap.xml` rows and query-only `?…` rows are skipped to keep the existing false-positive guards). `--modules all` now includes the four new modules |
+| Payload files | `data/lfi.txt`, `cmdi.txt`, `ssti.txt`, `xxe.txt` are the payload files of the `lfi` / `cmdi` / `ssti` / `xxe` modules; `data/nosqli.txt`, `ldap.txt`, `deser.txt`, `xpath.txt`, `graphql.txt` are the payload files of the five Phase 12 modules; `data/bac.txt`, `auth.txt`, `paths.txt` are appended to the hardcoded lists of `bac` / `auth` / `info` (the hardcoded lists stay authoritative; `robots.txt` / `sitemap.xml` rows and query-only `?…` rows are skipped to keep the existing false-positive guards). `--modules all` includes all 19 modules |
+| NoSQLi / LDAP / XPath | GET-only over URL parameters and GET forms; error-based (NoSQLi also has a `$where` timing probe and a `$ne`/`$eq` boolean contrast; LDAP and XPath are error-based only). POST / JSON request bodies are not tested |
+| Deserialization | Benign malformed / made-up-class probes only — no gadget chain is ever sent; a finding means the endpoint failed to deserialize untrusted input (JSON type-hint errors are an indicator, not RCE) |
+| GraphQL | Introspection / configuration-focused (introspection, depth, alias, batching, verbose errors) — not a full query or mutation test suite |
+| Crawler discovery | Candidate endpoints come from `robots.txt`, `sitemap.xml`, JS path hints, HTML comments, `Link` headers and 404 pages (each source capped, same-origin, never session-terminating); candidate parameter names are exposed by the crawler but are not fanned out as new native per-module requests |
+| Agentic planner | Attack-type suggestions, chain discovery and coverage-driven guidance are prompt text only — the plan is still validated against the tool catalogue, budget and scope |
 | Crawling | Depth-limited; JavaScript-rendered SPAs (React, Vue, Angular) require supplemental tooling (Playwright/Selenium) |
 | XSS | Reflection-based detection only; DOM-based and stored XSS require runtime execution or two-phase retrieval |
 | Authentication | Session cookie passthrough only: the scanner does not log in for an authenticated scan, renew tokens or handle MFA |
@@ -1136,7 +1156,7 @@ See its README and `docs/SECURITY.md`.
 - [ ] Re-scan DVWA and the production site with v2.1.3 to measure precision and recall
 - [ ] Wire or remove the unused payload lists (LFI, command injection, SSTI, XXE)
 - [ ] YAML-defined custom scan rule engine (no Python required)
-- [ ] GraphQL introspection and schema enumeration module
+- [x] GraphQL introspection and schema enumeration module (v2.1.3, Phase 12)
 - [ ] Stored XSS detection via sandboxed two-phase approach
 - [ ] Subdomain enumeration for expanded attack surface discovery
 - [ ] WebSocket security testing module

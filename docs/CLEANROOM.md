@@ -237,3 +237,44 @@ and the public sources above. It is not derived from any vendor document.
   is not part of that argv: its `data/paths.txt` extension changes the request
   counts by design (the 8c ruling recorded in `docs/AGENTIC_DESIGN.md` §L.2 /
   §L.7).
+* Phase 12 (batches 12a–12d) adds `modules/nosqli_scanner.py`,
+  `modules/ldap_scanner.py`, `modules/deser_scanner.py`,
+  `modules/xpath_scanner.py` and `modules/graphql_scanner.py`; the UNION SELECT
+  proof in `modules/sql_injection.py` and the `{{config}}` field-name proof in
+  `modules/ssti_scanner.py`; the five gate extractors and the SQLi / SSTI proof
+  extensions in `agentic/anti_hallucination.py`; the bounded discovery sources in
+  `modules/crawler.py`; the planner guidance and deeper context in
+  `agentic/planner.py` / `agentic/orchestrator.py`; the extended payload
+  generation and `PAYLOAD_DENY` rows in `agentic/tools/awptf_scan_tool.py`; the
+  local-only `agentic/tools/payload_lookup_tool.py` helper; the five new finding
+  kinds in `compliance/finding_kinds.py` and the additive mapping rows in the
+  three built-in catalogs; and the Phase 12 tests
+  (`tests/test_{nosqli,ldap,deser,xpath,graphql}_scanner.py`,
+  `tests/test_{sqli_union_proof,ssti_config_proof}.py`,
+  `agentic/tests/test_anti_hallucination_phase12.py`,
+  `agentic/tests/test_phase12_wiring.py`,
+  `tests/test_phase12c_crawler.py`,
+  `agentic/tests/test_phase12c_planner.py`,
+  `agentic/tests/test_phase12c_payloads.py`,
+  `agentic/tests/test_payload_lookup_tool.py`,
+  `agentic/tests/test_phase12_e2e.py`,
+  `compliance/tests/test_phase12_compliance.py`).
+  **Payload content:** the five `data/{nosqli,ldap,deser,xpath,graphql}.txt`
+  files were authored for this project in batch 12a (new files; not present in
+  the repository before). Every line is universal injection / probe syntax
+  (`' || 1==1 || '`, `*)(uid=*))(|(uid=*`, `O:8:"stdClass":0:{}`,
+  `{ __schema { types { name } } }`, …); no vendor payload list, wordlist,
+  SecLists content, scanner rule set or tool output corpus was copied, and the
+  optional local payload lookup helper ships **no** payload data — it only reads
+  an operator-supplied local directory. The frozen marker tables, the claim
+  grammars, the denial markers (`PAYLOAD_DENY`: format / gadget identifiers such
+  as `rO0AB`, `ysoserial`, `CommonsCollections`) and the catalog rationales are
+  original work written for this project; no ARTEX source was read or used
+  (§0.1, attestation above). No exploitation, data extraction or file-write
+  payload is added: the deserialization probes are benign malformed /
+  made-up-class bodies and the SQLi / SSTI proofs read DB metadata and config
+  field **names** only. With `--agentic` off and `--compliance` off the JSON,
+  SARIF, HTML and Markdown reports stay byte-identical to the Phase 6 / Phase 8
+  baseline for the fixed argv `--modules headers,crypto --threads 1 --delay 0
+  --json --sarif --markdown` (`tests/test_phase8_byte_identical.py`; no Phase 12
+  module or finding-type marker appears in either tree).

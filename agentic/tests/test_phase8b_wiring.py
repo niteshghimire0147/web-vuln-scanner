@@ -70,7 +70,8 @@ def test_module_specs_entries_are_registered_with_state_changing():
         assert MODULE_SPECS[tool]["cls"] is cls
         assert MODULE_SPECS[tool]["side_effect"] == "state_changing"
         assert AwptfScanTool(tool).side_effect == "state_changing"
-    assert PAYLOAD_MODULES == ("sqli", "xss")
+    # Phase 12c (§M.10): the tuple gained the five Phase 12 detection-depth modules.
+    assert PAYLOAD_MODULES == ("sqli", "xss", "nosqli", "ldap", "deser", "xpath", "graphql")
 
 
 def test_validate_inputs_accepts_get_inject_and_refuses_step_payloads():

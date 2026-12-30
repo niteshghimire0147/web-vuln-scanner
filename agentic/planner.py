@@ -35,6 +35,12 @@ FINDINGS_BY_MODULE_MAX_MODULES = 10
 FINDINGS_BY_MODULE_MAX_REASONS = 3
 FINDINGS_BY_MODULE_REASON_CHARS = 200
 
+# Bounds on the deeper context offered to the planner (Phase 12c, §M.8): the evidence ids
+# recorded by the run and the finding types seen so far, both inside the untrusted block.
+EVIDENCE_REFS_MAX = 10
+FINDING_TYPES_MAX = 20
+_DEEP_ITEM_CHARS = 120
+
 _SYSTEM_PROMPT = (
     "You are the planner of an authorised security-testing agent (AWPTF Layer 2). "
     "You do not scan anything yourself: you only choose which tool call the "
@@ -59,6 +65,38 @@ _SYSTEM_PROMPT = (
     "You cannot state facts about the target, cannot create, confirm or promote "
     "findings, and cannot change the scope."
 )
+
+#: Phase 12c (§M.8) planner guidance: attack-type suggestions by asset type, chain discovery
+#: after a finding, coverage-driven next steps and wider goal decomposition. Static guidance
+#: only — no target data; only tools in TOOL CATALOG may be chosen.
+_ATTACK_TYPE_GUIDE = (
+    " ATTACK-TYPE SUGGESTIONS — based on the asset type, consider these attack types: "
+    "login form: sqli, nosqli, ldap, auth, bac; "
+    "JSON API: nosqli, graphql, deser, api; "
+    "XML endpoint: xxe, xpath; "
+    "file upload: deser, lfi; "
+    "URL parameter: sqli, lfi, ssrf, cmdi, ssti, nosqli, xpath; "
+    "URL with file= or path=: lfi, xpath; "
+    "endpoint with .json or JSON body: nosqli, graphql, deser; "
+    "endpoint with ?search= or ?q=: sqli, xss, nosqli. "
+    "Only choose tools that exist in TOOL CATALOG. "
+    "CHAIN DISCOVERY — after a finding, consider these follow-ups: "
+    "SQLi found: the UNION SELECT DB-version proof runs automatically — look at "
+    "similar-named parameters on the same URL; "
+    "LFI found: try additional file paths (proof only — never /etc/shadow); "
+    "SSTI found: the {{config}} field-name proof runs automatically; "
+    "any finding: look at similar-named parameters (id -> user_id, post_id); "
+    "NoSQLi found: look at similar parameters with $ operators. "
+    "Follow-ups are still detection probes only. "
+    "COVERAGE-DRIVEN NEXT STEP: coverage shows which tools have already run against each "
+    "asset — pick UNTRIED attack types appropriate to the asset type instead of repeating "
+    "a tool that already ran there. "
+    "GOAL DECOMPOSITION: plan 5-10 steps per iteration when the remaining max_steps budget "
+    "allows, spanning several distinct attack types (diversity), instead of 1-2 repetitive "
+    "steps; use fewer steps only when the budget or the asset justifies it."
+)
+
+_SYSTEM_PROMPT = _SYSTEM_PROMPT + _ATTACK_TYPE_GUIDE
 
 
 def _count(value: Any) -> int:
@@ -102,6 +140,35 @@ def findings_by_module(evidence_summary: Any) -> Dict[str, Dict[str, Any]]:
                            "dropped": _count(row.get("dropped")),
                            "dropped_reasons": reasons}
     return bounded
+
+
+def _bounded_strings(values: Any, limit: int) -> List[str]:
+    """At most *limit* unique, stripped, length-clipped strings from *values*."""
+    out: List[str] = []
+    for value in (values if isinstance(values, (list, tuple)) else []):
+        text = str(value).strip()[:_DEEP_ITEM_CHARS]
+        if text and text not in out:
+            out.append(text)
+        if len(out) == limit:
+            break
+    return out
+
+
+def planner_deep_context(evidence_summary: Any) -> Dict[str, Any]:
+    """Bounded ``evidence_refs`` (max 10) + ``finding_types`` (max 20) for planner context.
+
+    Read from ``evidence_summary['agentic_run']`` (the orchestrator fills both from the
+    run's own evidence ids and admitted findings) and re-bounded here: the content is
+    target-derived, so it is only ever placed inside the untrusted-data block of the
+    prompt (Phase 12c, §M.8).
+    """
+    if not isinstance(evidence_summary, dict):
+        return {}
+    run = evidence_summary.get("agentic_run")
+    if not isinstance(run, dict):
+        return {}
+    return {"evidence_refs": _bounded_strings(run.get("evidence_refs"), EVIDENCE_REFS_MAX),
+            "finding_types": _bounded_strings(run.get("finding_types"), FINDING_TYPES_MAX)}
 
 
 def _without_module_view(evidence_summary: Any) -> Any:
@@ -156,7 +223,8 @@ class Planner:
         remaining = max(1, self._remaining_tokens())
         untrusted = {"coverage": coverage_summary,
                      "evidence_summary": _without_module_view(evidence_summary),
-                     "findings_by_module": findings_by_module(evidence_summary)}
+                     "findings_by_module": findings_by_module(evidence_summary),
+                     **planner_deep_context(evidence_summary)}
         lines = [
             f"GOAL: {goal}",
             "AUTHORISED SCOPE: " + json.dumps(self.scope),

@@ -2,9 +2,10 @@
 no-fabricated-mappings invariant (docs/AGENTIC_DESIGN.md §L.3, §J.6, §J.7).
 
 The four injection kinds (`lfi`, `ssti`, `xxe`, `command_injection`) are added
-to the vocabulary (21 kinds, 20 mappable), the module/type/title dispatch and
-the four "exploitable kinds" controls: EU AI Act Art.15, NIST ME.2 and MG.1.3,
-ISO 8.3. The catalog version stays `0.1-proposed` (operator ruling C4).
+to the vocabulary (26 kinds, 25 mappable after Phase 12 — 21 / 20 in this
+batch), the module/type/title dispatch and the four "exploitable kinds"
+controls: EU AI Act Art.15, NIST ME.2 and MG.1.3, ISO 8.3. The catalog version
+stays `0.1-proposed` (operator ruling C4).
 """
 import os
 import sys
@@ -26,19 +27,22 @@ TARGET_CONTROLS = {
     "nist_ai_rmf": ["ME.2", "MG.1.3"],
     "iso_42001": ["8.3"],
 }
+#: Phase 12d (§M.12): the five Phase 12 kinds extend each control by 5
+#: (Art.15 17→22, ME.2 17→22, MG.1.3 14→19, ISO 8.3 14→19).
 EXPECTED_COUNTS = {
-    ("eu_ai_act", "Art.15"): 17,
-    ("nist_ai_rmf", "ME.2"): 17,
-    ("nist_ai_rmf", "MG.1.3"): 14,
-    ("iso_42001", "8.3"): 14,
+    ("eu_ai_act", "Art.15"): 22,
+    ("nist_ai_rmf", "ME.2"): 22,
+    ("nist_ai_rmf", "MG.1.3"): 19,
+    ("iso_42001", "8.3"): 19,
 }
 
 
 # ── Vocabulary ──────────────────────────────────────────────────────────────
 
-def test_vocabulary_has_21_kinds_and_20_mappable():
-    assert len(FINDING_KINDS) == 21
-    assert len(MAPPABLE_KINDS) == 20
+def test_vocabulary_has_26_kinds_and_25_mappable():
+    # 21 / 20 after Phase 8; 26 / 25 after Phase 12 (§M.12).
+    assert len(FINDING_KINDS) == 26
+    assert len(MAPPABLE_KINDS) == 25
     for kind in KINDS:
         assert kind in FINDING_KINDS and kind in MAPPABLE_KINDS
     assert OTHER_KIND == "other" and OTHER_KIND not in MAPPABLE_KINDS

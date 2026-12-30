@@ -63,6 +63,9 @@ _POLICY: Dict[Tuple[str, str], Classification] = {
     # vuln_lookup (Phase 4, §I.4, 4c): offline lookup in the local operator DB —
     # no outbound request of any kind.
     ("vuln_lookup", "lookup"):   "read_only",
+    # payload_lookup (Phase 12c, §M.11): offline lookup of local payload-list files —
+    # no outbound request of any kind, read-only local file access only.
+    ("payload_lookup", "lookup"): "read_only",
     # browser (Phase 6, §K.1): headless render + DOM/JS/network inspection only.
     # Read-only by construction: no form submission, no clicking, no typing; the
     # route handler aborts every out-of-scope request before it is sent (§K.2).
@@ -82,6 +85,18 @@ _POLICY: Dict[Tuple[str, str], Classification] = {
     ("xxe",     "post_form"):    "state_changing",
     ("cmdi",    "get_inject"):   "read_only",
     ("cmdi",    "post_form"):    "state_changing",
+    # Phase 12 (§M): detection-depth modules — GET-only parameter probes keep the
+    # Phase 8 policy (get_inject read_only, post_form state_changing, never reached).
+    # deser POSTs benign serialized probe bodies (state_changing); graphql sends
+    # read-only query probes (introspection / depth / alias / batch / malformed).
+    ("nosqli",  "get_inject"):   "read_only",
+    ("nosqli",  "post_form"):    "state_changing",
+    ("ldap",    "get_inject"):   "read_only",
+    ("ldap",    "post_form"):    "state_changing",
+    ("xpath",   "get_inject"):   "read_only",
+    ("xpath",   "post_form"):    "state_changing",
+    ("deser",   "post_probe"):   "state_changing",
+    ("graphql", "query_probe"):  "read_only",
 }
 
 

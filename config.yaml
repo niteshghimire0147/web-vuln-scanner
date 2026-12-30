@@ -27,6 +27,12 @@ modules:             # false = left out of `--modules all`
   ssti:    true      # A03:2021 — Server-Side Template Injection
   xxe:     true      # A05:2021 — XML External Entity Injection (query-param XML only)
   cmdi:    true      # A03:2021 — OS Command Injection
+  # Phase 12: detection-depth modules (docs/AGENTIC_DESIGN.md §M) — detection only
+  nosqli:  true      # A03:2021 — NoSQL Injection (error / time / boolean, GET-only)
+  ldap:    true      # A03:2021 — LDAP Injection (error-based, GET-only)
+  deser:   true      # A08:2021 — Insecure Deserialization (benign probes)
+  xpath:   true      # A03:2021 — XPath Injection (error-based, GET-only)
+  graphql: true      # API8:2023 — GraphQL testing (introspection / limits, INFO)
 
 # Broken Authentication module (A07:2021) tunables.
 auth:

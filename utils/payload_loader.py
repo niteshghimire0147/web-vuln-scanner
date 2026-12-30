@@ -28,6 +28,12 @@ MODULE_FILE: dict[str, str] = {
     "cmdi":  "cmdi.txt",
     "ssti":  "ssti.txt",
     "xxe":   "xxe.txt",
+    # Phase 12 (§M): detection-depth modules (data/<module>.txt).
+    "nosqli":  "nosqli.txt",
+    "ldap":    "ldap.txt",
+    "deser":   "deser.txt",
+    "xpath":   "xpath.txt",
+    "graphql": "graphql.txt",
 }
 
 

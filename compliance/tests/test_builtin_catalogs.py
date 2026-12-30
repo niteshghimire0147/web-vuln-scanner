@@ -156,7 +156,8 @@ def test_eu_ai_act_maps_cybersecurity_and_risk_controls_only():
     catalog = _catalogs()["eu_ai_act"]
     mapped = [c.id for c in catalog.controls if c.finding_types]
     assert mapped == ["Art.9", "Art.15"]
-    assert len(catalog.control("Art.15").finding_types) == 17
+    # 13 baseline → 17 (Phase 8) → 22 (Phase 12, §M.12).
+    assert len(catalog.control("Art.15").finding_types) == 22
     assert {m.type for m in catalog.control("Art.9").finding_types} == {
         "open_port", "known_vulnerability"}
 

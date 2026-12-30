@@ -17,7 +17,11 @@ Extractors (``EXTRACTORS``) — one per finding class (docs §I.1):
 
 * ``sqli`` — reuses the existing false-positive-filter validator
   ``modules.false_positive_filter.FalsePositiveFilter.evaluate_sqli``: a
-  database error signature must be present in the captured response body;
+  database error signature must be present in the captured response body.
+  A finding carrying ``proof = "union_select_metadata"`` (Phase 12, §M.6) is
+  verified instead by the DB-metadata proof: the finding's ``db_version``
+  engine marker and version string must both appear verbatim in the captured
+  response body (DB metadata only — no schema, no user data);
 * ``xss`` — reuses ``FalsePositiveFilter.evaluate_xss``: the payload must
   appear unencoded in the captured response body;
 * ``header`` — a fixed parse of the finding's ``evidence`` text
@@ -77,7 +81,12 @@ Extractors (``EXTRACTORS``) — one per finding class (docs §I.1):
   payload and carry a numeric product ``A*B``, and the claimed result must
   equal ``str(A*B)`` and appear verbatim in the captured body. The time-based
   claim shape ``… time <payload> delay <seconds>`` is admitted by the shared
-  time-based rule (measured delay fields of the finding, §L.5);
+  time-based rule (measured delay fields of the finding, §L.5). A finding
+  carrying ``proof = "ssti_config_access"`` (Phase 12, §M.7) is verified by
+  the config-structure proof: the ``config_signature`` marker and every
+  ``config_fields`` field NAME must appear verbatim in the captured (redacted)
+  body, and no secret-shaped ``NAME=value`` may appear in the finding's
+  evidence — field names only, never values;
 * ``xxe`` — a fixed parse of ``xxe: <url> param <param> file <file_id> marker
   <signature>`` (Phase 8, §L.5): as ``lfi`` (url, frozen file-marker table,
   marker pair in the captured body), **and** the finding's payload must be an
@@ -89,11 +98,40 @@ Extractors (``EXTRACTORS``) — one per finding class (docs §I.1):
   captured body. The time-based claim shape ``cmdi: … time <payload> delay
   <seconds>`` is admitted by the shared time-based rule (measured delay fields
   of the finding, §L.5);
+* ``nosqli`` — a fixed parse of ``nosqli: <url> param <param> marker <marker>``
+  (Phase 12, §M.5: frozen NoSQL error table, marker not part of the payload),
+  ``nosqli: <url> param <param> time <payload> delay <seconds>`` (the shared
+  time-based rule) or ``nosqli: <url> param <param> boolean contrast <$ne
+  payload> <$eq payload>`` (the module's numeric ``contrast_delta_bytes`` /
+  ``contrast_threshold_bytes`` fields — fail closed without them — and the
+  payload must not be reflected in the captured body);
+* ``ldap`` — a fixed parse of ``ldap: <url> param <param> engine <engine>
+  marker <signature>``: engine + signature must be in the frozen
+  ``LDAP_MARKERS`` table and the marker pair (signature **and** a confirm
+  string) must appear verbatim in the captured response body;
+* ``deser`` — a fixed parse of ``deser: <url> engine <engine> marker <marker>``:
+  the marker must be one of the frozen ``DESER_MARKERS`` of that engine, must
+  not be part of the payload or request body, and must appear verbatim in the
+  captured response body;
+* ``xpath`` — a fixed parse of ``xpath: <url> param <param> marker <marker>``:
+  the marker must be in the frozen XPath table, not be part of the payload and
+  appear verbatim in the captured body. The Phase 12c ruling (§M.3) aligns the
+  gate to the module: an **engine-specific** signature is admitted on any
+  status (the application may swallow the error and answer 200) when the body
+  carries the module's XPath error context (``XPATH_CONTEXT_MARKERS``); a
+  **generic** marker keeps the module's rule — an error response
+  (status >= 400) whose body mentions XPath;
+* ``graphql`` — a fixed parse of ``graphql: <url> introspection types <n>``,
+  ``… depth <levels>``, ``… alias count <n>``, ``… batch size <n>`` and
+  ``… error disclosure <tag>``: the captured body must show the claimed
+  __schema / alias / batch / stack-trace markers (an errors block refutes a
+  depth or alias claim; a batch claim needs a JSON array of the claimed size);
 * ``generic`` — the finding's ``evidence`` field must appear verbatim in the
   captured response body. Also the fallback when a ``header`` / ``crypto`` /
   ``info`` / ``nmap`` / ``subdomains`` / ``server_analysis`` / ``vuln_lookup``
-  / ``lfi`` / ``ssti`` / ``xxe`` / ``command_injection`` finding's ``evidence``
-  text is not in that class's claim shape.
+  / ``lfi`` / ``ssti`` / ``xxe`` / ``command_injection`` / ``nosqli`` /
+  ``ldap`` / ``deser`` / ``xpath`` / ``graphql`` finding's ``evidence`` text is
+  not in that class's claim shape.
 
 So native and agentic findings are held to the same evidence criteria. The
 evidence entry is read from the run's evidence store (``agentic/evidence_store``)
@@ -104,6 +142,7 @@ executor) applies the decision.
 from __future__ import annotations
 
 import ast
+import json
 import re
 # ElementTree only ever parses the bounded ``<nmap_host>`` XML block this
 # project's own nmap tool recorded (see ``_extract_nmap``).
@@ -118,8 +157,17 @@ from agentic.tools.browser_tool import (DOM_XSS_PATTERN_IDS, SECRET_TYPES,
                                         parse_form_tag)
 from modules.false_positive_filter import FalsePositiveFilter
 from modules.cmdi_scanner import OUTPUT_MARKERS as CMDI_OUTPUT_MARKERS
+from modules.deser_scanner import DESER_MARKERS as DESER_ENGINE_MARKERS
+from modules.graphql_scanner import (ERROR_SIGNATURES as GRAPHQL_ERROR_SIGNATURES,
+                                     FRAMEWORKS as GRAPHQL_FRAMEWORKS,
+                                     STACK_PATTERNS as GRAPHQL_STACK_PATTERNS)
+from modules.ldap_scanner import LDAP_MARKERS as LDAP_ENGINE_MARKERS
 from modules.lfi_scanner import FILE_MARKERS as LFI_FILE_MARKERS
+from modules.nosqli_scanner import ERROR_MARKERS as NOSQLI_ERROR_MARKERS
 from modules.ssti_scanner import PRODUCT_RE as SSTI_PRODUCT_RE
+from modules.xpath_scanner import (XPATH_CONTEXT_MARKERS,
+                                   XPATH_GENERIC_MARKERS as XPATH_GENERIC,
+                                   XPATH_SPECIFIC_MARKERS as XPATH_SPECIFIC)
 
 VerificationHint = Literal["suspected", "unverified"]
 
@@ -131,13 +179,15 @@ UNVERIFIED: VerificationHint = "unverified"
 EXTRACTORS: Tuple[str, ...] = ("sqli", "xss", "header", "crypto", "info", "nmap",
                                "subdomains", "server_analysis", "vuln_lookup",
                                "browser", "lfi", "ssti", "xxe", "command_injection",
+                               "nosqli", "ldap", "deser", "xpath", "graphql",
                                "generic")
 
 # Classes whose claim is parsed out of the finding's ``evidence`` text
-# (§I.1, §I.4, §K.3, §L.5).
+# (§I.1, §I.4, §K.3, §L.5, §M.5).
 _CLAIM_CLASSES: Tuple[str, ...] = ("header", "crypto", "info", "nmap", "subdomains",
                                    "server_analysis", "vuln_lookup", "browser",
-                                   "lfi", "ssti", "xxe", "command_injection")
+                                   "lfi", "ssti", "xxe", "command_injection",
+                                   "nosqli", "ldap", "deser", "xpath", "graphql")
 
 # Module tag -> finding class. A module not listed here falls through to the
 # CWE / title heuristics and then to ``generic``.
@@ -147,6 +197,8 @@ _MODULE_CLASSES: Dict[str, str] = {
     "server_analysis": "server_analysis", "vuln_lookup": "vuln_lookup",
     "browser": "browser", "lfi": "lfi", "ssti": "ssti",
     "xxe": "xxe", "cmdi": "command_injection",
+    "nosqli": "nosqli", "ldap": "ldap", "deser": "deser",
+    "xpath": "xpath", "graphql": "graphql",
 }
 
 # Same default parameters the native path uses (modules/false_positive_filter.py).
@@ -579,6 +631,110 @@ def _parse_cmdi_claim(evidence: Any) -> Optional[Dict[str, Any]]:
     return None
 
 
+_NOSQLI_ERROR_CLAIM_RE = re.compile(
+    r"^nosqli: (?P<url>\S+) param (?P<param>\S+) marker (?P<marker>.+)$")
+_NOSQLI_TIME_CLAIM_RE = re.compile(
+    r"^nosqli: (?P<url>\S+) param (?P<param>\S+) time (?P<payload>.+?) "
+    r"delay (?P<delay>\d+(?:\.\d+)?)$")
+_NOSQLI_BOOLEAN_CLAIM_RE = re.compile(
+    r"^nosqli: (?P<url>\S+) param (?P<param>\S+) boolean contrast "
+    r"(?P<true_payload>\{.*?\}) (?P<false_payload>\{.*\})$")
+
+
+def _parse_nosqli_claim(evidence: Any) -> Optional[Dict[str, Any]]:
+    """``nosqli`` claim — error marker, time-based shape or boolean contrast (§M.5)."""
+    text = evidence.strip() if isinstance(evidence, str) else ""
+    if not text:
+        return None
+    match = _NOSQLI_TIME_CLAIM_RE.match(text)
+    if match:
+        return {"kind": "time", "url": match.group("url"), "param": match.group("param"),
+                "payload": match.group("payload"), "delay": match.group("delay")}
+    match = _NOSQLI_BOOLEAN_CLAIM_RE.match(text)
+    if match:
+        return {"kind": "boolean", "url": match.group("url"), "param": match.group("param"),
+                "true_payload": match.group("true_payload"),
+                "false_payload": match.group("false_payload")}
+    match = _NOSQLI_ERROR_CLAIM_RE.match(text)
+    if match:
+        return {"kind": "error", "url": match.group("url"), "param": match.group("param"),
+                "marker": match.group("marker")}
+    return None
+
+
+_LDAP_CLAIM_RE = re.compile(
+    r"^ldap: (?P<url>\S+) param (?P<param>\S+) engine (?P<engine>\S+) marker (?P<marker>.+)$")
+_DESER_CLAIM_RE = re.compile(
+    r"^deser: (?P<url>\S+) engine (?P<engine>\S+) marker (?P<marker>.+)$")
+_XPATH_CLAIM_RE = re.compile(
+    r"^xpath: (?P<url>\S+) param (?P<param>\S+) marker (?P<marker>.+)$")
+
+
+def _parse_ldap_claim(evidence: Any) -> Optional[Dict[str, Any]]:
+    """``ldap`` claim: ``ldap: <url> param <param> engine <engine> marker <signature>``."""
+    text = evidence.strip() if isinstance(evidence, str) else ""
+    if not text:
+        return None
+    match = _LDAP_CLAIM_RE.match(text)
+    if not match:
+        return None
+    return {"kind": "error", "url": match.group("url"), "param": match.group("param"),
+            "engine": match.group("engine"), "marker": match.group("marker")}
+
+
+def _parse_deser_claim(evidence: Any) -> Optional[Dict[str, Any]]:
+    """``deser`` claim: ``deser: <url> engine <engine> marker <marker>``."""
+    text = evidence.strip() if isinstance(evidence, str) else ""
+    if not text:
+        return None
+    match = _DESER_CLAIM_RE.match(text)
+    if not match:
+        return None
+    return {"kind": "error", "url": match.group("url"), "engine": match.group("engine"),
+            "marker": match.group("marker")}
+
+
+def _parse_xpath_claim(evidence: Any) -> Optional[Dict[str, Any]]:
+    """``xpath`` claim: ``xpath: <url> param <param> marker <marker>``."""
+    text = evidence.strip() if isinstance(evidence, str) else ""
+    if not text:
+        return None
+    match = _XPATH_CLAIM_RE.match(text)
+    if not match:
+        return None
+    return {"kind": "error", "url": match.group("url"), "param": match.group("param"),
+            "marker": match.group("marker")}
+
+
+_GRAPHQL_INTROSPECTION_CLAIM_RE = re.compile(
+    r"^graphql: (?P<url>\S+) introspection types (?P<types>\d+)$")
+_GRAPHQL_DEPTH_CLAIM_RE = re.compile(
+    r"^graphql: (?P<url>\S+) depth (?P<levels>\d+)$")
+_GRAPHQL_ALIAS_CLAIM_RE = re.compile(
+    r"^graphql: (?P<url>\S+) alias count (?P<count>\d+)$")
+_GRAPHQL_BATCH_CLAIM_RE = re.compile(
+    r"^graphql: (?P<url>\S+) batch size (?P<size>\d+)$")
+_GRAPHQL_ERROR_CLAIM_RE = re.compile(
+    r"^graphql: (?P<url>\S+) error disclosure (?P<tag>\S+)$")
+
+
+def _parse_graphql_claim(evidence: Any) -> Optional[Dict[str, Any]]:
+    """``graphql`` claim — introspection, depth, alias, batch or error disclosure (§M.5)."""
+    text = evidence.strip() if isinstance(evidence, str) else ""
+    if not text:
+        return None
+    for pattern, kind, key in (
+            (_GRAPHQL_INTROSPECTION_CLAIM_RE, "introspection", "types"),
+            (_GRAPHQL_DEPTH_CLAIM_RE, "depth", "levels"),
+            (_GRAPHQL_ALIAS_CLAIM_RE, "alias", "count"),
+            (_GRAPHQL_BATCH_CLAIM_RE, "batch", "size"),
+            (_GRAPHQL_ERROR_CLAIM_RE, "error_disclosure", "tag")):
+        match = pattern.match(text)
+        if match:
+            return {"kind": kind, "url": match.group("url"), key: match.group(key)}
+    return None
+
+
 _CLAIM_PARSERS: Dict[str, Any] = {
     "header": _parse_header_claim,
     "crypto": _parse_crypto_claim,
@@ -592,6 +748,11 @@ _CLAIM_PARSERS: Dict[str, Any] = {
     "ssti": _parse_ssti_claim,
     "xxe": _parse_xxe_claim,
     "command_injection": _parse_cmdi_claim,
+    "nosqli": _parse_nosqli_claim,
+    "ldap": _parse_ldap_claim,
+    "deser": _parse_deser_claim,
+    "xpath": _parse_xpath_claim,
+    "graphql": _parse_graphql_claim,
 }
 
 
@@ -616,11 +777,57 @@ def finding_class(finding: Dict[str, Any]) -> str:
     return "generic"
 
 
+#: Engine marker token(s) that must appear verbatim in the captured body for a
+#: ``union_select_metadata`` proof (Phase 12, §M.6) — DB metadata only.
+_SQLI_UNION_ENGINE_MARKERS: Dict[str, Tuple[str, ...]] = {
+    "MySQL/MariaDB": ("MySQL", "MariaDB"),
+    "PostgreSQL": ("PostgreSQL",),
+    "MSSQL": ("Microsoft SQL Server",),
+    "Oracle": ("Oracle",),
+    "SQLite": ("SQLite",),
+}
+
+
+def _union_proof_of(finding: Dict[str, Any]) -> Optional[Tuple[str, str]]:
+    """``(engine, version)`` from a ``union_select_metadata`` finding, or ``None``."""
+    if finding.get("proof") != "union_select_metadata":
+        return None
+    db_version = finding.get("db_version")
+    if not isinstance(db_version, dict):
+        return None
+    engine, version = db_version.get("engine"), db_version.get("version")
+    if not isinstance(engine, str) or not isinstance(version, str) or not engine or not version:
+        return None
+    return engine, version
+
+
 def _extract_sqli(finding: Dict[str, Any], entry: Any) -> Tuple[bool, str]:
-    """SQLi: the existing FPF DB-error-signature validator over the captured body."""
+    """SQLi: the FPF DB-error-signature validator, or the UNION DB-metadata proof.
+
+    The existing check is unchanged for findings without a ``proof`` field. A finding
+    that claims ``proof = "union_select_metadata"`` (Phase 12, §M.6) is admitted only
+    when its ``db_version`` engine marker and version string both appear verbatim in
+    the captured response body — a malformed or unbound proof is refused (fail closed).
+    """
     body = _response_body(entry)
     if not body:
         return False, "no response body captured in the evidence entry"
+    if finding.get("proof") == "union_select_metadata":
+        proof = _union_proof_of(finding)
+        if proof is None:
+            return False, ("the finding claims a union_select_metadata proof but carries no "
+                           "db_version {engine, version} fields (fail closed)")
+        engine, version = proof
+        markers = _SQLI_UNION_ENGINE_MARKERS.get(engine)
+        if markers is None:
+            return False, f"unknown DB engine {engine!r} for the union_select_metadata proof"
+        if version not in body or not any(marker in body for marker in markers):
+            return False, (f"the union_select_metadata proof is not bound: the {engine} marker "
+                           f"and version {version!r} do not both appear verbatim in the "
+                           "captured response body")
+        return True, (f"union_select_metadata proof: the {engine} marker and version "
+                      f"{version!r} appear verbatim in the captured response body "
+                      "(DB metadata only)")
     decision = _FILTER.evaluate_sqli(payload=_payload_of(finding), response_body=body)
     return bool(decision.keep), decision.reason
 
@@ -1078,12 +1285,63 @@ def _extract_lfi(finding: Dict[str, Any], entry: Any,
                   "verbatim in the captured response body")
 
 
+#: A secret-shaped ``NAME = value`` assignment (field values must never be evidence).
+_SSTI_SECRET_SHAPED_RE = re.compile(
+    r"(?i)\b(?:SECRET_KEY|PASSWORD|PASSWD|TOKEN|API_KEY|PRIVATE_KEY)[A-Z0-9_]*"
+    r"\s*[:=]\s*(?!\[REDACTED\])['\"]?[^\s,}\]]+")
+
+
+def _ssti_secret_shaped(finding: Dict[str, Any]) -> bool:
+    """True when the finding's evidence or config-field list carries a ``NAME=value`` secret."""
+    blob = str(finding.get("evidence") or "")
+    fields = finding.get("config_fields")
+    if isinstance(fields, list):
+        blob += " " + " ".join(str(name) for name in fields)
+    return _SSTI_SECRET_SHAPED_RE.search(blob) is not None
+
+
+def _extract_ssti_config(finding: Dict[str, Any], entry: Any,
+                         claim: Dict[str, Any], body: str) -> Tuple[bool, str]:
+    """SSTI config-structure proof (Phase 12, §M.7) — field NAMES only, never values."""
+    refusal = _require_url(claim.get("url", ""), entry)
+    if refusal:
+        return False, refusal
+    signature = finding.get("config_signature")
+    if not isinstance(signature, str) or not signature:
+        return False, "a ssti_config_access proof needs a config_signature marker (fail closed)"
+    fields = finding.get("config_fields")
+    if not isinstance(fields, list):
+        return False, "a ssti_config_access proof needs a config_fields list (fail closed)"
+    if _ssti_secret_shaped(finding):
+        return False, ("the finding's evidence carries a secret-shaped NAME=value — config "
+                       "field names only are admitted, never values")
+    if signature not in body:
+        return False, (f"the config marker {signature!r} does not appear verbatim in the "
+                       "captured response body")
+    for name in fields:
+        if not isinstance(name, str) or not name or name not in body:
+            return False, (f"the claimed config field name {name!r} does not appear verbatim "
+                           "in the captured response body")
+    if not fields and "." not in signature:
+        return False, ("the config proof carries neither config field names nor a class-name "
+                       "marker (fail closed)")
+    return True, (f"config-access proof: the config marker {signature!r} and "
+                  f"{len(fields)} field name(s) appear verbatim in the captured (redacted) "
+                  "response body; no secret-shaped value is present")
+
+
 def _extract_ssti(finding: Dict[str, Any], entry: Any,
                   claim: Dict[str, Any]) -> Tuple[bool, str]:
-    """SSTI: the probe's re-derived arithmetic result verbatim in the body (or time rule)."""
+    """SSTI: the probe's re-derived arithmetic result verbatim in the body (or time rule).
+
+    A finding carrying ``proof = "ssti_config_access"`` (Phase 12, §M.7) is verified
+    by the config-structure proof instead (field names only).
+    """
     body = _response_body(entry)
     if not body:
         return False, "no response body captured in the evidence entry"
+    if finding.get("proof") == "ssti_config_access":
+        return _extract_ssti_config(finding, entry, claim, body)
     if claim.get("kind") == "time":
         return _extract_time_claim(finding, entry, claim, body)
     refusal = _require_url(claim.get("url", ""), entry)
@@ -1170,6 +1428,245 @@ def _extract_command_injection(finding: Dict[str, Any], entry: Any,
                   "body and is not part of the payload")
 
 
+# ── Phase 12 claim extractors (§M.5) ─────────────────────────────────────────
+
+#: Frozen NoSQL DB error markers of the nosqli module.
+_NOSQLI_MARKERS: Tuple[str, ...] = tuple(marker for _engine, marker in NOSQLI_ERROR_MARKERS)
+
+#: Frozen LDAP marker pairs: ``(engine, signature) -> confirm strings``.
+_LDAP_MARKERS: Dict[Tuple[str, str], Tuple[str, ...]] = {
+    (engine, signature): tuple(confirms)
+    for engine, signature, confirms in LDAP_ENGINE_MARKERS
+}
+
+#: Frozen XPath markers (engine-specific + generic).
+_XPATH_MARKERS: Tuple[str, ...] = tuple(
+    marker for _engine, marker in XPATH_SPECIFIC) + tuple(XPATH_GENERIC)
+
+#: Phase 12c (§M.3 ruling) — the gate and the module share one rule: an engine-specific
+#: signature is admitted on ANY status when the captured body carries the module's XPath
+#: error context (``XPATH_CONTEXT_MARKERS``); a generic marker keeps the status >= 400
+#: requirement. The context tokens are the module's own frozen table.
+_XPATH_SPECIFIC_MARKERS: Tuple[str, ...] = tuple(marker for _e, marker in XPATH_SPECIFIC)
+
+#: GraphQL stack-trace tags → compiled pattern.
+_GRAPHQL_STACK_PATTERNS: Dict[str, Any] = dict(GRAPHQL_STACK_PATTERNS)
+
+
+def _extract_nosqli(finding: Dict[str, Any], entry: Any,
+                    claim: Dict[str, Any]) -> Tuple[bool, str]:
+    """NoSQLi: frozen DB error marker, the shared time rule, or the boolean-contrast fields."""
+    body = _response_body(entry)
+    if not body:
+        return False, "no response body captured in the evidence entry"
+    if claim.get("kind") == "time":
+        return _extract_time_claim(finding, entry, claim, body)
+    refusal = _require_url(claim.get("url", ""), entry)
+    if refusal:
+        return False, refusal
+    if claim.get("kind") == "boolean":
+        return _extract_nosqli_boolean(finding, claim, body)
+    marker = claim.get("marker", "")
+    if marker not in _NOSQLI_MARKERS:
+        return False, (f"claimed marker {marker!r} is not in the frozen NoSQL error table "
+                       f"{list(_NOSQLI_MARKERS)}")
+    payload = _payload_of(finding)
+    if payload and marker in payload:
+        return False, (f"the claimed marker {marker!r} is part of the payload itself — a "
+                       "reflection is not a DB error")
+    if marker not in body:
+        return False, (f"the claimed NoSQL error marker {marker!r} does not appear verbatim "
+                       "in the captured response body")
+    return True, (f"the frozen NoSQL error marker {marker!r} appears verbatim in the captured "
+                  "response body and is not part of the payload")
+
+
+def _extract_nosqli_boolean(finding: Dict[str, Any], claim: Dict[str, Any],
+                            body: str) -> Tuple[bool, str]:
+    """Boolean-contrast claim: the module's numeric contrast fields (§M.5, C6 pattern).
+
+    The contrast is read from ``contrast_delta_bytes`` / ``contrast_threshold_bytes``
+    (never re-measured by the gate) and the ``$ne`` payload must not be reflected.
+    """
+    delta = finding.get("contrast_delta_bytes")
+    threshold = finding.get("contrast_threshold_bytes")
+    if (isinstance(delta, bool) or isinstance(threshold, bool)
+            or not isinstance(delta, (int, float))
+            or not isinstance(threshold, (int, float))):
+        return False, ("a boolean-contrast claim needs numeric contrast_delta_bytes and "
+                       "contrast_threshold_bytes fields on the finding (fail closed)")
+    if float(threshold) <= 0:
+        return False, f"contrast_threshold_bytes {threshold!r} is not a positive threshold"
+    if float(delta) < float(threshold):
+        return False, (f"the module's measured contrast {float(delta):.0f} bytes is below its "
+                       f"threshold {float(threshold):.0f} bytes")
+    true_payload = claim.get("true_payload") or ""
+    if true_payload and true_payload in body:
+        return False, ("the $ne contrast payload is reflected verbatim in the captured "
+                       "response body — a reflection is not a boolean contrast")
+    return True, (f"boolean-contrast claim: the module measured a body delta of "
+                  f"{float(delta):.0f} bytes over its {float(threshold):.0f} byte threshold "
+                  "and the $ne payload is not reflected; the contrast is not re-measured "
+                  "by the gate")
+
+
+def _extract_ldap(finding: Dict[str, Any], entry: Any,
+                  claim: Dict[str, Any]) -> Tuple[bool, str]:
+    """LDAP: the frozen marker pair (engine signature + a confirm string) in the body."""
+    body = _response_body(entry)
+    if not body:
+        return False, "no response body captured in the evidence entry"
+    refusal = _require_url(claim.get("url", ""), entry)
+    if refusal:
+        return False, refusal
+    engine, signature = claim.get("engine", ""), claim.get("marker", "")
+    confirms = _LDAP_MARKERS.get((engine, signature))
+    if confirms is None:
+        return False, (f"engine {engine!r} / marker {signature!r} is not in the frozen LDAP "
+                       "marker table")
+    payload = _payload_of(finding)
+    if payload and signature in payload:
+        return False, (f"the claimed LDAP signature {signature!r} is part of the payload "
+                       "itself — a reflection is not an LDAP error")
+    if signature not in body:
+        return False, (f"the claimed LDAP signature {signature!r} does not appear verbatim "
+                       "in the captured response body")
+    if not any(confirm in body for confirm in confirms):
+        return False, (f"the {engine} marker pair is incomplete: none of its confirm strings "
+                       "is in the captured response body")
+    return True, (f"the {engine} LDAP marker pair ({signature!r} + a confirm string) appears "
+                  "verbatim in the captured response body")
+
+
+def _extract_deser(finding: Dict[str, Any], entry: Any,
+                   claim: Dict[str, Any]) -> Tuple[bool, str]:
+    """Deserialization: the engine-specific frozen marker verbatim in the body."""
+    body = _response_body(entry)
+    if not body:
+        return False, "no response body captured in the evidence entry"
+    refusal = _require_url(claim.get("url", ""), entry)
+    if refusal:
+        return False, refusal
+    engine, marker = claim.get("engine", ""), claim.get("marker", "")
+    markers = DESER_ENGINE_MARKERS.get(engine)
+    if markers is None:
+        return False, f"engine {engine!r} is not in the frozen deserialization marker table"
+    if marker not in markers:
+        return False, (f"claimed marker {marker!r} is not one of the frozen {engine} "
+                       "deserialization markers")
+    sent = _payload_of(finding) + " " + _request_body(entry)
+    if marker in sent:
+        return False, (f"the claimed marker {marker!r} is part of the payload — a reflection "
+                       "is not a deserialization error")
+    if marker not in body:
+        return False, (f"the claimed {engine} deserialization marker {marker!r} does not "
+                       "appear verbatim in the captured response body")
+    return True, (f"the frozen {engine} marker {marker!r} appears verbatim in the captured "
+                  "response body and is not part of the payload")
+
+
+def _extract_xpath(finding: Dict[str, Any], entry: Any,
+                   claim: Dict[str, Any]) -> Tuple[bool, str]:
+    """XPath: frozen marker verbatim in the captured body — the module's own rule (§M.3).
+
+    Phase 12c ruling: an engine-specific signature is admitted on any status when the body
+    carries the XPath error context (``XPATH_CONTEXT_MARKERS`` — the app may swallow the
+    error and answer 200); a generic marker is only admitted on an error response
+    (status >= 400) whose body mentions XPath, exactly like ``match_xpath_marker``.
+    """
+    body = _response_body(entry)
+    if not body:
+        return False, "no response body captured in the evidence entry"
+    refusal = _require_url(claim.get("url", ""), entry)
+    if refusal:
+        return False, refusal
+    marker = claim.get("marker", "")
+    specific = marker in _XPATH_SPECIFIC_MARKERS
+    if not specific and marker not in XPATH_GENERIC:
+        return False, (f"claimed marker {marker!r} is not in the frozen XPath marker table "
+                       f"{list(_XPATH_MARKERS)}")
+    payload = _payload_of(finding)
+    if payload and marker in payload:
+        return False, (f"the claimed marker {marker!r} is part of the payload itself — a "
+                       "reflection is not an XPath error")
+    if marker not in body:
+        return False, (f"the claimed XPath marker {marker!r} does not appear verbatim in the "
+                       "captured response body")
+    context = any(tok in body for tok in XPATH_CONTEXT_MARKERS)
+    status = _response_status(entry)
+    if specific:
+        if not context:
+            return False, ("an engine-specific XPath signature needs the XPath error context "
+                           "in the captured response body")
+        return True, (f"the engine-specific XPath marker {marker!r} appears verbatim in the "
+                      f"captured response body (status {status!r}) with the XPath error context")
+    if status is None or status < 400:
+        return False, ("a generic XPath marker is only admitted from an error response — the "
+                       f"captured status {status!r} is not >= 400")
+    if not context:
+        return False, ("a generic XPath marker needs the XPath error context in the captured "
+                       "response body")
+    return True, (f"the generic XPath marker {marker!r} appears verbatim in the captured error "
+                  "response body (status >= 400) with the XPath error context")
+
+
+def _extract_graphql(finding: Dict[str, Any], entry: Any,
+                     claim: Dict[str, Any]) -> Tuple[bool, str]:
+    """GraphQL: introspection / depth / alias / batch / error-disclosure markers."""
+    body = _response_body(entry)
+    if not body:
+        return False, "no response body captured in the evidence entry"
+    refusal = _require_url(claim.get("url", ""), entry)
+    if refusal:
+        return False, refusal
+    kind = claim.get("kind")
+    if kind == "introspection":
+        if '"__schema"' in body and '"types"' in body:
+            return True, ("the __schema / types introspection response appears verbatim in "
+                          "the captured response body")
+        return False, ("the captured response body does not contain the __schema / types "
+                       "introspection markers")
+    if kind == "depth":
+        if '"__schema"' in body and '"errors"' not in body:
+            return True, ("the captured response body holds a __schema response without an "
+                          "errors block for the deep query")
+        return False, ("a depth claim needs a captured __schema response with no errors "
+                       "block (a depth-limit error refutes it)")
+    if kind == "alias":
+        if '"a1"' in body and '"data"' in body and '"errors"' not in body:
+            return True, ("the captured response body holds a data.a1 alias response "
+                          "without an errors block")
+        return False, ("the captured response body does not show an accepted a1 alias "
+                       "without errors")
+    if kind == "batch":
+        size = claim.get("size", "")
+        try:
+            parsed = json.loads(body)
+        except ValueError:
+            return False, ("the captured response body is not JSON — the batch claim cannot "
+                           "be verified")
+        if (isinstance(parsed, list) and all(isinstance(item, dict) for item in parsed)
+                and len(parsed) == int(size or -1)):
+            return True, f"a JSON array of {len(parsed)} batch results was captured"
+        return False, f"the captured response body is not a JSON array of {size} batch results"
+    if kind == "error_disclosure":
+        tag = claim.get("tag", "")
+        pattern = _GRAPHQL_STACK_PATTERNS.get(tag)
+        if pattern is None:
+            return False, f"unknown stack-trace tag {tag!r}"
+        if not pattern.search(body):
+            return False, (f"the claimed {tag!r} stack-trace marker does not appear in the "
+                           "captured response body")
+        low = body.lower()
+        if not (any(fw in low for fw in GRAPHQL_FRAMEWORKS)
+                or any(sig.lower() in low for sig in GRAPHQL_ERROR_SIGNATURES)):
+            return False, ("the captured body carries no GraphQL error signature or framework "
+                           "marker")
+        return True, (f"the {tag!r} stack-trace marker and a GraphQL error marker appear in "
+                      "the captured response body")
+    return False, f"unknown graphql claim kind {kind!r}"
+
+
 def _extract_time_claim(finding: Dict[str, Any], entry: Any, claim: Dict[str, Any],
                         body: str) -> Tuple[bool, str]:
     """Shared time-based admission rule (§L.5, operator ruling C6) — ``suspected`` only.
@@ -1222,6 +1719,11 @@ _EXTRACTORS: Dict[str, Any] = {
     "ssti": _extract_ssti,
     "xxe": _extract_xxe,
     "command_injection": _extract_command_injection,
+    "nosqli": _extract_nosqli,
+    "ldap": _extract_ldap,
+    "deser": _extract_deser,
+    "xpath": _extract_xpath,
+    "graphql": _extract_graphql,
     "generic": _extract_generic,
 }
 

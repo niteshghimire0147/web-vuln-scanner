@@ -20,6 +20,9 @@ from typing import Any, Dict, Tuple
 #: Closed vocabulary, in documentation order. ``other`` is never mappable.
 FINDING_KINDS: Tuple[str, ...] = (
     "sql_injection", "xss", "ssrf", "lfi", "ssti", "xxe", "command_injection",
+    # Phase 12 (§M.1, §M.12): the five detection-depth modules.
+    "nosql_injection", "ldap_injection", "xpath_injection", "insecure_deserialization",
+    "graphql_issue",
     "access_control", "authentication",
     "api_security", "ai_risk", "missing_security_header",
     "weak_security_configuration", "transport_security", "secret_exposure",
@@ -50,6 +53,12 @@ _MODULE_KINDS: Dict[str, str] = {
     "ssti": "ssti",
     "xxe": "xxe",
     "cmdi": "command_injection",
+    # Phase 12 (§M.1, §M.12): the five detection-depth modules.
+    "nosqli": "nosql_injection",
+    "ldap": "ldap_injection",
+    "xpath": "xpath_injection",
+    "deser": "insecure_deserialization",
+    "graphql": "graphql_issue",
 }
 
 #: Explicit finding ``type`` -> kind (used for module-less / imported findings,
@@ -67,10 +76,33 @@ _TYPE_KINDS: Dict[str, str] = {
     "server-side template injection": "ssti",
     "xml external entity injection": "xxe",
     "command injection": "command_injection",
+    # Phase 12 (§M.1): keys are lower-case — the ``type`` strings the five
+    # detection-depth modules actually emit (every GraphQL variant → graphql_issue).
+    "nosql injection": "nosql_injection",
+    "ldap injection": "ldap_injection",
+    "insecure deserialization": "insecure_deserialization",
+    "xpath injection": "xpath_injection",
+    "graphql issue": "graphql_issue",
+    "graphql introspection enabled": "graphql_issue",
+    "graphql introspection": "graphql_issue",
+    "graphql query depth not limited": "graphql_issue",
+    "graphql depth": "graphql_issue",
+    "graphql alias abuse not limited": "graphql_issue",
+    "graphql alias": "graphql_issue",
+    "graphql batching abuse not limited": "graphql_issue",
+    "graphql batch": "graphql_issue",
+    "graphql error disclosure": "graphql_issue",
 }
 
 #: Secondary title-keyword rules (module-less findings only), first match wins.
+#: Phase 12 (§M.1): ``nosql``/``ldap``/``xpath``/``deser``/``graphql`` phrases come first —
+#: "nosql injection" contains "sql injection" as a substring, so it must match before it.
 _TITLE_KEYWORDS: Tuple[Tuple[str, str], ...] = (
+    ("nosql injection", "nosql_injection"),
+    ("ldap injection", "ldap_injection"),
+    ("xpath injection", "xpath_injection"),
+    ("insecure deserialization", "insecure_deserialization"),
+    ("graphql", "graphql_issue"),
     ("sql injection", "sql_injection"),
     ("reflected xss", "xss"),
     ("cross-site scripting", "xss"),

@@ -155,6 +155,33 @@ controls:
           An OS command injection finding is an unfavourable evaluation result
           for the secure-and-resilient trustworthy characteristic MEASURE 2
           requires to be evaluated and documented. First-draft mapping.
+      - type: nosql_injection
+        rationale: >-
+          A NoSQL injection finding is an unfavourable evaluation result for the
+          secure-and-resilient trustworthy characteristic MEASURE 2 requires to
+          be evaluated and documented. First-draft mapping.
+      - type: ldap_injection
+        rationale: >-
+          An LDAP injection finding is an unfavourable evaluation result for the
+          secure-and-resilient trustworthy characteristic MEASURE 2 requires to
+          be evaluated and documented. First-draft mapping.
+      - type: xpath_injection
+        rationale: >-
+          An XPath injection finding is an unfavourable evaluation result for the
+          secure-and-resilient trustworthy characteristic MEASURE 2 requires to
+          be evaluated and documented. First-draft mapping.
+      - type: insecure_deserialization
+        rationale: >-
+          An insecure deserialization finding is an unfavourable evaluation
+          result for the secure-and-resilient trustworthy characteristic MEASURE
+          2 requires to be evaluated and documented. First-draft mapping.
+      - type: graphql_issue
+        rationale: >-
+          A GraphQL interface weakness (introspection enabled, unbounded depth,
+          alias or batching abuse, verbose error disclosure) is an unfavourable
+          evaluation result for the secure-and-resilient trustworthy
+          characteristic MEASURE 2 requires to be evaluated and documented.
+          First-draft mapping.
 
   - id: ME.3
     title: "Mechanisms for tracking identified AI risks over time"
@@ -253,5 +280,30 @@ controls:
       - type: command_injection
         rationale: >-
           An exploitable OS command injection flaw is a high-priority risk
+          requiring a documented response (mitigate, transfer, avoid or accept)
+          under MANAGE 1.3. First-draft mapping.
+      - type: nosql_injection
+        rationale: >-
+          An exploitable NoSQL injection flaw is a high-priority risk requiring a
+          documented response (mitigate, transfer, avoid or accept) under
+          MANAGE 1.3. First-draft mapping.
+      - type: ldap_injection
+        rationale: >-
+          An exploitable LDAP injection flaw is a high-priority risk requiring a
+          documented response (mitigate, transfer, avoid or accept) under
+          MANAGE 1.3. First-draft mapping.
+      - type: xpath_injection
+        rationale: >-
+          An exploitable XPath injection flaw is a high-priority risk requiring a
+          documented response (mitigate, transfer, avoid or accept) under
+          MANAGE 1.3. First-draft mapping.
+      - type: insecure_deserialization
+        rationale: >-
+          An exploitable insecure deserialization flaw is a high-priority risk
+          requiring a documented response (mitigate, transfer, avoid or accept)
+          under MANAGE 1.3. First-draft mapping.
+      - type: graphql_issue
+        rationale: >-
+          An exposed or misconfigured GraphQL interface is a high-priority risk
           requiring a documented response (mitigate, transfer, avoid or accept)
           under MANAGE 1.3. First-draft mapping.

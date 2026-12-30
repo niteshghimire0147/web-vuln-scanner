@@ -10,6 +10,12 @@ enough; a reflected probe is not a computed result.
 GET-only: POST forms are never submitted (POST-form injection is deferred,
 §L.0). Time-based SSTI is deferred (§L.1.2); detection is deterministic — no
 model call of any kind.
+
+Phase 12 (§M.7): after the arithmetic proof the module sends the bounded
+engine-specific config-access probes (``CONFIG_PROBES``) and records config
+STRUCTURE only — the engine marker and the field NAMES (``config_fields`` +
+``proof = "ssti_config_access"``). Secret values are never captured: the attached
+response context is the redacted config output (values replaced by ``[REDACTED]``).
 """
 from __future__ import annotations
 
@@ -34,6 +40,84 @@ MAX_PAYLOADS = 25
 
 #: Claim prefix the deterministic gate parses out of ``evidence`` (§L.5).
 CLAIM_PREFIX = "ssti:"
+
+#: Config-access probes (Phase 12 §M.7) — engine-specific; the response is parsed for
+#: config STRUCTURE only (field names), never for values.
+CONFIG_PROBES: Tuple[str, ...] = (
+    "{{config}}", "{{config.__class__}}", "${config}", "{{_self.env}}",
+    "<%= config %>", "{{.}}",
+)
+
+#: Frozen config-structure markers: ``(engine, signature)`` — field NAMES only.
+CONFIG_SIGNATURES: Tuple[Tuple[str, str], ...] = (
+    ("flask", "Config {"),
+    ("flask", "flask.config.Config"),
+    ("twig", "Twig_Environment"),
+    ("twig", "Twig\\Environment"),
+)
+
+#: A config field name followed by a delimiter — the value after it is never captured.
+CONFIG_FIELD_RE = re.compile(r"([A-Za-z_][A-Za-z0-9_]{1,40})[\"']?\s*(?::|=>|=)")
+MAX_CONFIG_PROBES = len(CONFIG_PROBES)
+MAX_CONFIG_FIELDS = 25
+_SECRET_VALUE_RE = re.compile(
+    r"(?i)((?:SECRET|PASSWORD|PASSWD|TOKEN|API_KEY|PRIVATE_KEY)[A-Za-z0-9_]*"
+    r"[\"']?\s*(?::|=>|=))(\s*)(?!\s*\[REDACTED\])([^\n,}\]]+)")
+
+
+def config_signature_of(body: str) -> Optional[str]:
+    """The first frozen config-structure signature present in *body*, or ``None``."""
+    text = body or ""
+    for _engine, signature in CONFIG_SIGNATURES:
+        if signature in text:
+            return signature
+    return None
+
+
+def config_engine(body: str) -> Optional[str]:
+    """The engine of the first frozen config-structure marker in *body*, or ``None``."""
+    text = body or ""
+    for engine, signature in CONFIG_SIGNATURES:
+        if signature in text:
+            return engine
+    return None
+
+
+def config_fields(body: str) -> List[str]:
+    """The config field NAMES in *body* (never values), unique, bounded (§M.7)."""
+    text = body or ""
+    names: List[str] = []
+    seen: set = set()
+    for match in CONFIG_FIELD_RE.finditer(text):
+        name = match.group(1)
+        rest = text[match.end():match.end() + 2]
+        if rest.startswith("//") or name.lower() in ("http", "https", "true", "false", "none"):
+            continue
+        if name in seen:
+            continue
+        seen.add(name)
+        names.append(name)
+        if len(names) >= MAX_CONFIG_FIELDS:
+            break
+    return names
+
+
+def redact_config_values(body: str, fields: List[str]) -> str:
+    """*body* with every config field value replaced by ``[REDACTED]`` (names kept)."""
+    text = body or ""
+    for name in fields:
+        text = re.sub(rf"({re.escape(name)}[\"']?\s*(?::|=>|=)\s*)([^\n,}}\]]+)",
+                      r"\1[REDACTED]", text)
+    return _SECRET_VALUE_RE.sub(r"\1\2[REDACTED]", text)
+
+
+class _RedactedResponse:
+    """Response proxy carrying only the redacted config output (no secret values)."""
+
+    def __init__(self, response: Any, text: str) -> None:
+        self.status_code = getattr(response, "status_code", None)
+        self.headers = getattr(response, "headers", {})
+        self.text = text
 
 
 def ssti_probes(payload: str) -> Optional[Tuple[str, str, str, str]]:
@@ -179,9 +263,43 @@ class SstiScanner(ScannerBase):
             if not result_in((cross.text or "") if cross is not None else "", expected_cross):
                 continue                       # the cross-check must compute too
             self._emitted.add((url, param))
-            self.findings.append(self.attach_response_context(
+            finding = self.attach_response_context(
                 self._finding_for(url=url, param=param, payload=payload, result=expected,
-                                  form=form), resp, payload))
+                                  form=form), resp, payload)
+            self._config_proof(finding, send)
+            self.findings.append(finding)
+            return
+
+    def _config_proof(self, finding: dict, send: Any) -> None:
+        """After the arithmetic proof: try the engine-specific config-access probes (§M.7).
+
+        Captures config STRUCTURE only — the engine marker, ``config_signature`` and the
+        field NAMES (``config_fields``). Secret values (SECRET_KEY, passwords, tokens)
+        are never captured: the attached response context is the redacted config output.
+        """
+        for probe in CONFIG_PROBES:
+            try:
+                resp = send(probe)
+            except requests.RequestException:
+                continue
+            self._pause()
+            if resp is None or int(getattr(resp, "status_code", 500) or 500) >= 400:
+                continue
+            body = resp.text or ""
+            engine = config_engine(body)
+            signature = config_signature_of(body)
+            if engine is None or signature is None:
+                continue                      # no config-structure marker (or payload echo only)
+            fields = config_fields(body)
+            if not fields and "." not in signature:
+                continue                      # no field names and no class-name proof
+            finding["proof"] = "ssti_config_access"
+            finding["config_engine"] = engine
+            finding["config_signature"] = signature
+            finding["config_fields"] = fields
+            finding["config_probe"] = probe
+            self.attach_response_context(
+                finding, _RedactedResponse(resp, redact_config_values(body, fields)))
             return
 
     def _finding_for(self, *, url: str, param: str, payload: str, result: str,

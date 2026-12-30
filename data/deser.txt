@@ -1,0 +1,44 @@
+# Insecure deserialization probe payloads — OWASP A08:2021 (Phase 12, §M.4)
+# Benign probe-only: malformed or made-up-class serialized objects.
+# NO gadget chains, NO code execution, NO real class names.
+# The binary Java (AC ED 00 05) and Python pickle probes are built into
+# modules/deser_scanner.py; this file holds the text formats (PHP, YAML, JSON).
+
+# ── PHP serialize (empty/made-up objects and malformed strings) ───────────────
+O:8:"stdClass":0:{}
+O:8:"stdClass":1:{s:1:"a";s:1:"b";}
+O:8:"stdClass":2:{
+O:4:"Test":0:{}
+O:4:"Test":1:{s:1:"a";s:1:"b";}
+a:1:{s:1:"x";s:1:"y";}
+a:2:{s:1:"x";i:1;s:1:"y";i:2;}
+a:0:{}
+s:4:"test";
+s:5:"hello";
+i:1;
+b:1;
+d:1.5;
+N;
+O:8:
+a:1:
+s:4:"test"
+
+# ── YAML (benign name tags and malformed documents) ───────────────────────────
+!!python/name:builtins.str
+!!python/name:builtins.dict
+!!python/name:builtins.list
+!!python/name:builtins.int
+a: [1, 2
+key: !!python/name:builtins.str
+- a
+- b: [1, 2
+{unclosed: [1, 2
+
+# ── JSON type hints (made-up classes only) ────────────────────────────────────
+{"@class": "awptf.probe.NoSuchClass"}
+{"@type": "awptf.probe.NoSuchClass"}
+{"@type": "awptf.probe.NoSuchClass", "val": "x"}
+{"@class": "awptf.probe.NoSuchClass", "x": 1}
+["awptf.probe.NoSuchClass", {}]
+{"@type": "awptf.probe.OtherClass"}
+{"@class": "awptf.probe.OtherClass"}

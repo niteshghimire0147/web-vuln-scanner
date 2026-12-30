@@ -1,0 +1,22 @@
+# GraphQL probes — Phase 12 (docs/AGENTIC_DESIGN.md §M.5)
+# Read-only probes: introspection, depth, alias, batch and malformed queries.
+# Classified by structure in modules/graphql_scanner.py.
+
+# -- introspection --
+{ __schema { types { name } } }
+{ __schema { types { fields { name } } } }
+{ __type(name: "Query") { name fields { name } } }
+
+# -- malformed --
+{
+query {
+{ __schema {
+
+# -- depth (10-level nested introspection query) --
+{ __schema { types { fields { type { fields { type { fields { type { fields { type { fields { type { fields { type { fields { type { fields { type { fields { type { fields { type { name } } } } } } } } } } } } } } } } } } } } } } }
+
+# -- alias (100 aliases of __typename) --
+{a1: __typename, a2: __typename, a3: __typename, a4: __typename, a5: __typename, a6: __typename, a7: __typename, a8: __typename, a9: __typename, a10: __typename, a11: __typename, a12: __typename, a13: __typename, a14: __typename, a15: __typename, a16: __typename, a17: __typename, a18: __typename, a19: __typename, a20: __typename, a21: __typename, a22: __typename, a23: __typename, a24: __typename, a25: __typename, a26: __typename, a27: __typename, a28: __typename, a29: __typename, a30: __typename, a31: __typename, a32: __typename, a33: __typename, a34: __typename, a35: __typename, a36: __typename, a37: __typename, a38: __typename, a39: __typename, a40: __typename, a41: __typename, a42: __typename, a43: __typename, a44: __typename, a45: __typename, a46: __typename, a47: __typename, a48: __typename, a49: __typename, a50: __typename, a51: __typename, a52: __typename, a53: __typename, a54: __typename, a55: __typename, a56: __typename, a57: __typename, a58: __typename, a59: __typename, a60: __typename, a61: __typename, a62: __typename, a63: __typename, a64: __typename, a65: __typename, a66: __typename, a67: __typename, a68: __typename, a69: __typename, a70: __typename, a71: __typename, a72: __typename, a73: __typename, a74: __typename, a75: __typename, a76: __typename, a77: __typename, a78: __typename, a79: __typename, a80: __typename, a81: __typename, a82: __typename, a83: __typename, a84: __typename, a85: __typename, a86: __typename, a87: __typename, a88: __typename, a89: __typename, a90: __typename, a91: __typename, a92: __typename, a93: __typename, a94: __typename, a95: __typename, a96: __typename, a97: __typename, a98: __typename, a99: __typename, a100: __typename}
+
+# -- batch (JSON array of 50 queries) --
+[{"query": "{ __typename }"}, {"query": "{ __typename }"}, {"query": "{ __typename }"}, {"query": "{ __typename }"}, {"query": "{ __typename }"}, {"query": "{ __typename }"}, {"query": "{ __typename }"}, {"query": "{ __typename }"}, {"query": "{ __typename }"}, {"query": "{ __typename }"}, {"query": "{ __typename }"}, {"query": "{ __typename }"}, {"query": "{ __typename }"}, {"query": "{ __typename }"}, {"query": "{ __typename }"}, {"query": "{ __typename }"}, {"query": "{ __typename }"}, {"query": "{ __typename }"}, {"query": "{ __typename }"}, {"query": "{ __typename }"}, {"query": "{ __typename }"}, {"query": "{ __typename }"}, {"query": "{ __typename }"}, {"query": "{ __typename }"}, {"query": "{ __typename }"}, {"query": "{ __typename }"}, {"query": "{ __typename }"}, {"query": "{ __typename }"}, {"query": "{ __typename }"}, {"query": "{ __typename }"}, {"query": "{ __typename }"}, {"query": "{ __typename }"}, {"query": "{ __typename }"}, {"query": "{ __typename }"}, {"query": "{ __typename }"}, {"query": "{ __typename }"}, {"query": "{ __typename }"}, {"query": "{ __typename }"}, {"query": "{ __typename }"}, {"query": "{ __typename }"}, {"query": "{ __typename }"}, {"query": "{ __typename }"}, {"query": "{ __typename }"}, {"query": "{ __typename }"}, {"query": "{ __typename }"}, {"query": "{ __typename }"}, {"query": "{ __typename }"}, {"query": "{ __typename }"}, {"query": "{ __typename }"}, {"query": "{ __typename }"}]

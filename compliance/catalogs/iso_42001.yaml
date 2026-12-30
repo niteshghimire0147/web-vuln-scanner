@@ -123,6 +123,28 @@ controls:
           A confirmed OS command injection flaw shows risk treatment is not
           effective against this identified risk (Clause 8.3). First-draft
           mapping.
+      - type: nosql_injection
+        rationale: >-
+          A confirmed NoSQL injection flaw shows risk treatment is not effective
+          against this identified risk (Clause 8.3). First-draft mapping.
+      - type: ldap_injection
+        rationale: >-
+          A confirmed LDAP injection flaw shows risk treatment is not effective
+          against this identified risk (Clause 8.3). First-draft mapping.
+      - type: xpath_injection
+        rationale: >-
+          A confirmed XPath injection flaw shows risk treatment is not effective
+          against this identified risk (Clause 8.3). First-draft mapping.
+      - type: insecure_deserialization
+        rationale: >-
+          A confirmed insecure deserialization flaw shows risk treatment is not
+          effective against this identified risk (Clause 8.3). First-draft
+          mapping.
+      - type: graphql_issue
+        rationale: >-
+          A confirmed GraphQL interface weakness shows risk treatment is not
+          effective against this identified risk (Clause 8.3). First-draft
+          mapping.
 
   - id: "8.4"
     title: "AI system impact assessment (operation)"

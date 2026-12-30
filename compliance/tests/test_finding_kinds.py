@@ -2,7 +2,7 @@
 
 Every reachable module → kind pair of the approved dispatch table is asserted
 with the title/type the shipped module actually produces; the set of kinds the
-table reaches must equal the 20 mappable kinds (``"other"`` stays the fallback).
+table reaches must equal the 25 mappable kinds (``"other"`` stays the fallback).
 """
 import os
 import sys
@@ -96,12 +96,38 @@ REACHABLE_CASES = [
              "title": "XML External Entity Injection via 'xml'"}, "xxe"),
     ("cmdi", {"module": "cmdi", "type": "Command Injection",
               "title": "Command Injection via 'host'"}, "command_injection"),
+    # Phase 12 (§M.1, §M.12): the five detection-depth modules.
+    ("nosqli", {"module": "nosqli", "type": "NoSQL Injection",
+                "title": "NoSQL Injection via URL parameter 'q'"}, "nosql_injection"),
+    ("ldap", {"module": "ldap", "type": "LDAP Injection",
+              "title": "LDAP Injection via URL parameter 'uid'"}, "ldap_injection"),
+    ("deser", {"module": "deser", "type": "Insecure Deserialization",
+               "title": "Insecure Deserialization (java) at http://x/import"},
+     "insecure_deserialization"),
+    ("xpath", {"module": "xpath", "type": "XPath Injection",
+               "title": "XPath Injection via URL parameter 'title'"}, "xpath_injection"),
+    ("graphql-introspection", {"module": "graphql", "type": "GraphQL Introspection Enabled",
+                               "title": "GraphQL introspection enabled at http://x/graphql"},
+     "graphql_issue"),
+    ("graphql-depth", {"module": "graphql", "type": "GraphQL Query Depth Not Limited",
+                       "title": "GraphQL query depth limit not enforced at http://x/graphql"},
+     "graphql_issue"),
+    ("graphql-alias", {"module": "graphql", "type": "GraphQL Alias Abuse Not Limited",
+                       "title": "GraphQL alias abuse not limited at http://x/graphql"},
+     "graphql_issue"),
+    ("graphql-batch", {"module": "graphql", "type": "GraphQL Batching Abuse Not Limited",
+                       "title": "GraphQL batching abuse not limited at http://x/graphql"},
+     "graphql_issue"),
+    ("graphql-error", {"module": "graphql", "type": "GraphQL Error Disclosure",
+                       "title": "GraphQL verbose error disclosure at http://x/graphql"},
+     "graphql_issue"),
 ]
 
 
 def test_vocabulary_is_closed_and_unique():
-    assert len(FINDING_KINDS) == 21
-    assert len(set(FINDING_KINDS)) == 21
+    assert len(FINDING_KINDS) == 26
+    assert len(set(FINDING_KINDS)) == 26
+    assert len(MAPPABLE_KINDS) == 25
     assert "other" in FINDING_KINDS
     assert "other" not in MAPPABLE_KINDS
     assert set(MAPPABLE_KINDS) == set(FINDING_KINDS) - {"other"}
@@ -186,6 +212,21 @@ def test_nmap_dispatches_on_finding_type_only():
     ({"title": "No Account Lockout After Failed Logins"}, "authentication"),
     ({"title": "API1:2023 - Broken Object Level Authorization (BOLA)"}, "api_security"),
     ({"title": "LLM01:2025 — Prompt Injection Vulnerability Detected"}, "ai_risk"),
+    # Phase 12 (§M.1): explicit type and title fallbacks without a module tag.
+    ({"type": "NoSQL Injection"}, "nosql_injection"),
+    ({"type": "LDAP Injection"}, "ldap_injection"),
+    ({"type": "Insecure Deserialization"}, "insecure_deserialization"),
+    ({"type": "XPath Injection"}, "xpath_injection"),
+    ({"type": "GraphQL Issue"}, "graphql_issue"),
+    ({"type": "GraphQL Introspection Enabled"}, "graphql_issue"),
+    ({"type": "GraphQL Query Depth Not Limited"}, "graphql_issue"),
+    ({"title": "NoSQL Injection via URL parameter 'q'"}, "nosql_injection"),
+    ({"title": "LDAP Injection via URL parameter 'uid'"}, "ldap_injection"),
+    ({"title": "Insecure Deserialization (pickle) at http://x/import"},
+     "insecure_deserialization"),
+    ({"title": "XPath Injection via URL parameter 'title'"}, "xpath_injection"),
+    ({"title": "GraphQL introspection enabled at http://x/graphql"}, "graphql_issue"),
+    ({"title": "GraphQL verbose error disclosure at http://x/graphql"}, "graphql_issue"),
 ])
 def test_secondary_rules_for_module_less_findings(finding, expected):
     assert finding_kind(finding) == expected
