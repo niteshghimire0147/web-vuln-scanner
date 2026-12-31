@@ -288,7 +288,14 @@ def _install_rate_limit(session: requests.Session, args: argparse.Namespace):
     """Phase 9: attach native rate-limit governance + network monitoring to the scan
     session. Returns (manager, monitor) or None when disabled. CLI flags override
     config.yaml. Guarding wraps session.request only — no module is modified and no
-    extra request is ever issued for detection."""
+    extra request is ever issued for detection.
+
+    Phase 15/2B: ``--rate-limit-disable`` (the console passes it for a target whose
+    ``rate_limit_disabled`` flag the operator enabled) constructs the manager with
+    ``disabled=True`` — it still counts events for the report but no longer honours
+    Retry-After, backs off on 429/503 or pauses a host. The flag is announced loudly on
+    stderr + the log so the choice stays auditable.
+    """
     cfg = load_config()
     overrides = {
         "request_delay_seconds": getattr(args, "rate_limit_delay", None),
@@ -296,9 +303,14 @@ def _install_rate_limit(session: requests.Session, args: argparse.Namespace):
         "maximum_events":        getattr(args, "rate_limit_max_events", None),
     }
     rl_cfg = RateLimitConfig.from_config(cfg, overrides)
-    if not rl_cfg.enabled:
+    disabled = bool(getattr(args, "rate_limit_disable", False))
+    if disabled:
+        print("WARNING: rate limit respect disabled — this scan may cause IP bans on "
+              "aggressive targets", file=sys.stderr)
+        log.warning("RATE LIMIT DISABLED for this scan — per-target flag from console")
+    if not rl_cfg.enabled and not disabled:
         return None
-    manager  = RateLimitManager(rl_cfg, logger=log)
+    manager  = RateLimitManager(rl_cfg, logger=log, disabled=disabled)
     monitor  = NetworkMonitor(logger=log)
     detector = RateLimitDetector()
     guard_session(session, manager, monitor, detector)
@@ -1105,6 +1117,13 @@ Examples:
         "--rate-limit-max-events", type=int, default=None, dest="rate_limit_max_events",
         metavar="N",
         help="Maximum rate-limit events recorded in the report ledger (overrides config).",
+    )
+    parser.add_argument(
+        "--rate-limit-disable", action="store_true", default=False,
+        dest="rate_limit_disable",
+        help=("Per-target flag from the console: disable rate-limit respect for this scan "
+              "(no Retry-After wait, no 429/503 backoff, no host pause — events are still "
+              "counted for the report). Use only on targets you own."),
     )
     parser.add_argument("-v", "--verbose", action="store_true",
                         help="Verbose output")

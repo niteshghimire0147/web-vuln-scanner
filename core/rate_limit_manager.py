@@ -257,18 +257,28 @@ class RateLimitManager:
     def __init__(self, config: RateLimitConfig,
                  sleep_fn: Callable[[float], None] = time.sleep,
                  clock: Callable[[], float] = time.monotonic,
-                 logger=None, notifier: Optional[Callable[[dict], None]] = None) -> None:
+                 logger=None, notifier: Optional[Callable[[dict], None]] = None,
+                 disabled: bool = False) -> None:
         self.config = config
         self._backoff = config.backoff()
         self._sleep = sleep_fn
         self._clock = clock
         self._log = logger
         self._notifier = notifier
+        #: Phase 15/2B — per-target ``--rate-limit-disable``: when True the ledger still
+        #: counts events (for reporting) but Retry-After is ignored, no backoff is applied
+        #: and a host is never paused. The manager itself stays installed.
+        self._disabled = bool(disabled)
         self._lock = threading.Lock()
         self._hosts: dict[str, _HostState] = {}
         self._events: list[dict] = []
         self._event_total = 0
         self._cancelled = False
+
+    @property
+    def disabled(self) -> bool:
+        """True when rate-limit respect is disabled for this scan (per-target flag)."""
+        return self._disabled
 
     # ── public query ─────────────────────────────────────────────────────────
     def events(self) -> list:
@@ -278,14 +288,14 @@ class RateLimitManager:
     def is_paused(self, host: str) -> bool:
         with self._lock:
             st = self._hosts.get(host)
-            return bool(st and st.paused)
+            return bool(not self._disabled and st and st.paused)
 
     def summary(self) -> dict:
         with self._lock:
             hosts = sorted(self._hosts)
             paused = sorted(h for h in hosts if self._hosts[h].paused)
             total_wait = round(sum(st.total_wait for st in self._hosts.values()), 3)
-            return {
+            summary = {
                 "enabled": self.config.enabled,
                 "total_events": self._event_total,
                 "recorded_events": len(self._events),
@@ -297,6 +307,11 @@ class RateLimitManager:
                 "total_wait_seconds": total_wait,
                 "cancelled": self._cancelled,
             }
+            if self._disabled:
+                # Only present when the per-target --rate-limit-disable flag is on, so a
+                # default scan's report stays byte-identical to the engine's baseline.
+                summary["disabled"] = True
+            return summary
 
     # ── operator controls ──────────────────────────────────────────────────────
     def cancel(self) -> None:
@@ -322,6 +337,13 @@ class RateLimitManager:
         a paused host, and apply any polite delay / backoff / server-requested wait.
         Sleeping happens outside the lock so other threads are not blocked."""
         if not self.config.enabled:
+            return
+        if self._disabled:
+            # Rate-limit respect disabled for this scan (per-target flag from the console):
+            # cancellation still works; nothing waits, nothing backs off, no host is paused.
+            with self._lock:
+                if self._cancelled:
+                    raise ScanCancelled("assessment cancelled by operator")
             return
         wait = 0.0
         with self._lock:
@@ -367,6 +389,18 @@ class RateLimitManager:
             return
         with self._lock:
             st = self._hosts.setdefault(host, _HostState())
+            if self._disabled:
+                # Counting/ledger only (reporting stays intact) — Retry-After is ignored,
+                # no backoff step is queued and the host is never paused.
+                if signal.kind == CONFIRMED:
+                    st.had_failure = True
+                    self._add_event_locked(host, CONFIRMED, signal)
+                elif signal.kind == SUSPECTED:
+                    st.suspected_count += 1
+                    self._add_event_locked(host, SUSPECTED, signal)
+                elif signal.kind == SERVICE_ERROR:
+                    self._add_event_locked(host, SERVICE_ERROR, signal)
+                return
             # Honor a server Retry-After as a backoff hint on ANY signal that carries one,
             # regardless of status — but only pause-eligible signals can auto-pause.
             if signal.retry_after is not None and self.config.respect_retry_after:
@@ -427,7 +461,7 @@ class RateLimitManager:
 
     # ── internals (lock held) ──────────────────────────────────────────────────
     def _pause_locked(self, host: str, st: _HostState, reason: str) -> None:
-        if st.paused:
+        if self._disabled or st.paused:
             return
         st.paused = True
         st.pause_reason = reason
