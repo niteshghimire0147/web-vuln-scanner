@@ -83,3 +83,6 @@ run.txt
 
 # Private web console lives in its own repo; not tracked by the public scanner.
 awptf-web-console/
+
+# Clean-room: third-party architecture reference notes stay local, never tracked.
+ARTEX_ARCHITECTURE_REFERENCE.md

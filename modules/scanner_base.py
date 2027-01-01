@@ -55,6 +55,8 @@ class ScannerBase(ABC):
         timeout: int = 10,
         delay: float = 0.0,
         custom_payloads: Optional[List[str]] = None,
+        time_budget: Optional[float] = None,
+        max_requests: Optional[int] = None,
     ):
         """
         Args:
@@ -65,6 +67,9 @@ class ScannerBase(ABC):
             delay: Seconds to sleep between requests (rate limiting).
             custom_payloads: Override payload list from -w / data/<module>.txt.
                              Empty list means "no override — use module defaults."
+            time_budget: Optional per-module wall-clock budget in seconds (Phase 25).
+                         None = no cap (existing modules keep their exact behaviour).
+            max_requests: Optional per-module request cap (Phase 25). None = no cap.
         """
         self.session = session
         self.target = target_url.rstrip("/")
@@ -73,6 +78,13 @@ class ScannerBase(ABC):
         self.delay = delay
         self.custom_payloads: List[str] = custom_payloads or []
         self.findings: List[dict] = []
+        # ── Phase 25: per-module budget (cooperative — a module stops itself) ──
+        self.time_budget: Optional[float] = time_budget
+        self.max_requests: Optional[int] = max_requests
+        self._budget_started: float = time.monotonic()
+        self.requests_made: int = 0
+        #: True once the module stopped early because its budget was spent.
+        self.time_capped: bool = False
 
     @abstractmethod
     def scan(self) -> List[dict]:
@@ -141,6 +153,47 @@ class ScannerBase(ABC):
         """Honour --delay between requests."""
         if self.delay > 0:
             time.sleep(self.delay)
+
+    # ── Per-module time / request budget (Phase 25) ───────────────────────────
+
+    def budget_left(self) -> Optional[float]:
+        """Seconds left in this module's wall-clock budget (None = no time budget)."""
+        if not self.time_budget or self.time_budget <= 0:
+            return None
+        return max(0.0, self.time_budget - (time.monotonic() - self._budget_started))
+
+    def out_of_budget(self) -> bool:
+        """True when the module's time or request budget is spent.
+
+        Marks ``time_capped`` so the caller (main.py) can record a 'time-capped — partial
+        results' note. Modules without a budget are never capped.
+        """
+        left = self.budget_left()
+        spent = ((left is not None and left <= 0.0)
+                 or (self.max_requests is not None and self.max_requests > 0
+                     and self.requests_made >= self.max_requests))
+        if spent:
+            self.time_capped = True
+        return spent
+
+    def _request(self, method: str, url: str, **kwargs):
+        """Budget-aware ``session.request``. Returns ``None`` once the budget is spent.
+
+        Without a budget it is a plain pass-through (existing modules are unchanged). With a
+        budget the per-request timeout is clamped to the remaining time and the request count
+        is enforced — the module returns its partial findings instead of running until the
+        global scan kill.
+        """
+        if self.out_of_budget():
+            return None
+        left = self.budget_left()
+        if left is not None:
+            timeout = kwargs.get("timeout") or self.timeout
+            kwargs["timeout"] = max(1, min(float(timeout), max(1.0, left)))
+        try:
+            return self.session.request(method, url, **kwargs)
+        finally:
+            self.requests_made += 1
 
     # ── Response context (Phase 1: evidence capture for FP verification) ──────
 

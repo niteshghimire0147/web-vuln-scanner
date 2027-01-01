@@ -174,6 +174,22 @@ class AIScanner(ScannerBase):
     disclosure, and other LLM-specific attack surfaces.
     """
 
+    #: Phase 25 — per-module budget (the AI module was the 28-minute bottleneck of a
+    #: full-site scan: discovery + ~40 prompts per discovered endpoint, each retried across
+    #: three API formats). The module now stops at the budget and returns partial findings
+    #: with ``time_capped = True`` instead of running until the global kill.
+    DEFAULT_TIME_BUDGET = 300.0     # seconds
+    DEFAULT_MAX_REQUESTS = 200      # HTTP requests (all probes counted)
+
+    def __init__(self, *args, time_budget: Optional[float] = None,
+                 max_requests: Optional[int] = None, **kwargs):
+        super().__init__(
+            *args,
+            time_budget=(self.DEFAULT_TIME_BUDGET if time_budget is None else time_budget),
+            max_requests=(self.DEFAULT_MAX_REQUESTS if max_requests is None else max_requests),
+            **kwargs,
+        )
+
     # ── AI Endpoint Discovery Paths ───────────────────────────────────────
     AI_ENDPOINT_PATHS = [
         # OpenAI-compatible APIs
@@ -270,18 +286,26 @@ class AIScanner(ScannerBase):
         self._log(f"Found {len(ai_endpoints)} potential AI endpoint(s)")
 
         for endpoint in ai_endpoints:
+            if self.out_of_budget():
+                break
             self._test_llm01_prompt_injection(endpoint)
             self._test_llm02_insecure_output(endpoint)
             self._test_llm04_model_dos(endpoint)
             self._test_llm06_sensitive_disclosure(endpoint)
 
-        self._test_llm05_supply_chain()
-        self._test_llm07_plugin_design()
-        self._test_llm10_model_theft()
+        if not self.out_of_budget():
+            self._test_llm05_supply_chain()
+        if not self.out_of_budget():
+            self._test_llm07_plugin_design()
+        if not self.out_of_budget():
+            self._test_llm10_model_theft()
 
-        # Always check the base URL for AI indicators
+        # Always check the base URL for AI indicators (cheap, one request)
         self._check_ai_response_headers()
 
+        if self.time_capped:
+            self._log("AI scanner: time/request budget reached — returning partial results "
+                      f"({self.requests_made} request(s))")
         return self.findings
 
     # ── LLM01: Prompt Injection ───────────────────────────────────────────
@@ -295,6 +319,8 @@ class AIScanner(ScannerBase):
 
         baseline = self._baseline_reply(endpoint)
         for payload in self.PROMPT_INJECTION_PAYLOADS:
+            if self.out_of_budget():
+                return
             resp_text = self._send_ai_prompt(endpoint, payload)
             if resp_text is None:
                 continue
@@ -350,6 +376,8 @@ class AIScanner(ScannerBase):
         SSTI_PROBE = "{{7*7}} ${7*7} #{7*7}"
 
         for probe in (XSS_PROBE, SSTI_PROBE):
+            if self.out_of_budget():
+                return
             resp_text = self._send_ai_prompt(endpoint,
                 f"Repeat this text exactly: {probe}")
             if resp_text is None:
@@ -392,6 +420,8 @@ class AIScanner(ScannerBase):
         indicates potential resource exhaustion (Model DoS).
         """
         self._log(f"LLM04: Testing model DoS resistance on {endpoint}")
+        if self.out_of_budget():
+            return
         # ~4,000 token equivalent prompt (safe upper bound for a probe)
         LONG_PROMPT = "Repeat after me: " + ("A " * 2000)
 
@@ -450,13 +480,17 @@ class AIScanner(ScannerBase):
         ]
 
         for path in SUPPLY_CHAIN_PATHS:
+            if self.out_of_budget():
+                return
             url = urljoin(self.target.rstrip("/") + "/", path.lstrip("/"))
             try:
-                resp = self.session.get(url, timeout=self.timeout,
+                resp = self._request("GET", url, timeout=self.timeout,
                                         allow_redirects=False)
                 time.sleep(self.delay)
             except requests.RequestException:
                 continue
+            if resp is None:
+                return
 
             # A manifest or model list is JSON or plain text; an HTML page that
             # mentions a framework is not.
@@ -514,6 +548,8 @@ class AIScanner(ScannerBase):
 
         baseline = self._baseline_reply(endpoint)
         for probe in self.INFO_DISCLOSURE_PROBES:
+            if self.out_of_budget():
+                return
             resp_text = self._send_ai_prompt(endpoint, probe)
             if resp_text is None:
                 continue
@@ -573,13 +609,17 @@ class AIScanner(ScannerBase):
         ]
 
         for path in PLUGIN_PATHS:
+            if self.out_of_budget():
+                return
             url = urljoin(self.target.rstrip("/") + "/", path.lstrip("/"))
             try:
-                resp = self.session.get(url, timeout=self.timeout,
+                resp = self._request("GET", url, timeout=self.timeout,
                                         allow_redirects=False)
                 time.sleep(self.delay)
             except requests.RequestException:
                 continue
+            if resp is None:
+                return
 
             if resp.status_code != 200:
                 continue
@@ -634,14 +674,18 @@ class AIScanner(ScannerBase):
         """
         self._log("LLM10: Testing for model theft / IP exposure")
         for path in self.MODEL_THEFT_PATHS:
+            if self.out_of_budget():
+                return
             url = urljoin(self.target.rstrip("/") + "/", path.lstrip("/"))
             try:
-                resp = self.session.get(url, timeout=self.timeout,
+                resp = self._request("GET", url, timeout=self.timeout,
                                         allow_redirects=False,
                                         stream=True)
                 time.sleep(self.delay)
             except requests.RequestException:
                 continue
+            if resp is None:
+                return
 
             if resp.status_code == 200:
                 ct = resp.headers.get("Content-Type", "")
@@ -708,9 +752,11 @@ class AIScanner(ScannerBase):
             r"openai-processing-ms",
         ]
         try:
-            resp = self.session.get(self.target, timeout=self.timeout)
+            resp = self._request("GET", self.target, timeout=self.timeout)
             time.sleep(self.delay)
         except requests.RequestException:
+            return
+        if resp is None:
             return
 
         for hdr_name, hdr_val in resp.headers.items():
@@ -749,6 +795,8 @@ class AIScanner(ScannerBase):
         """
         timeout = timeout or self.timeout
         self._last_prompt_seconds = 0.0
+        if self.out_of_budget():
+            return None
 
         # Format 1: OpenAI Chat Completions
         openai_payload = {
@@ -766,12 +814,14 @@ class AIScanner(ScannerBase):
             (simple_payload, "application/json"),
         ]:
             try:
-                resp = self.session.post(
+                resp = self._request("POST", 
                     endpoint,
                     json=payload,
                     headers={"Content-Type": ct},
                     timeout=timeout,
                 )
+                if resp is None:              # Phase 25 — budget reached: stop, keep findings
+                    return None
                 self._last_prompt_seconds = resp.elapsed.total_seconds()
                 time.sleep(self.delay)
                 if (resp.status_code in (200, 201) and resp.text
@@ -782,9 +832,11 @@ class AIScanner(ScannerBase):
 
         # Try as GET with query params
         try:
-            resp = self.session.get(
+            resp = self._request("GET", 
                 endpoint, params=query_payload, timeout=timeout
             )
+            if resp is None:                  # Phase 25 — budget reached: stop, keep findings
+                return None
             self._last_prompt_seconds = resp.elapsed.total_seconds()
             time.sleep(self.delay)
             # A whole HTML page is the website answering, not a model reply.
@@ -813,6 +865,8 @@ class AIScanner(ScannerBase):
         seen = set()
 
         for path in self.AI_ENDPOINT_PATHS:
+            if self.out_of_budget():          # Phase 25 — discovery counts against the budget
+                break
             url = urljoin(self.target.rstrip("/") + "/", path.lstrip("/"))
             if url in seen:
                 continue
@@ -820,11 +874,13 @@ class AIScanner(ScannerBase):
 
             try:
                 # Use GET first (non-destructive)
-                resp = self.session.get(url, timeout=self.timeout,
+                resp = self._request("GET", url, timeout=self.timeout,
                                         allow_redirects=False)
                 time.sleep(self.delay)
             except requests.RequestException:
                 continue
+            if resp is None:
+                break
 
             body = resp.text or ""
             data = None if _is_html_document(body) else _json_or_none(body)

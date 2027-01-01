@@ -151,6 +151,16 @@ ALL_MODULES = [
     "graphql",
 ]
 
+#: Phase 25 — modules that are opt-in for ``--modules all`` (never in the default set:
+#: full-site scans run them only when named, e.g. ``--modules all,ai``). The AI/LLM module
+#: was a 28-minute bottleneck on a 19-module scan; see ``modules/ai_scanner.py``.
+OPT_IN_MODULES = ("ai",)
+
+#: Phase 25 — the modules that need the crawler (their endpoint-level checks are skipped
+#: together with it when a ``--time-limit`` is reached before the crawl).
+CRAWL_MODULES = ("sqli", "xss", "bac", "ssrf", "lfi", "ssti", "xxe", "nosqli", "ldap",
+                 "deser", "xpath")
+
 MODULE_LABELS = {
     "headers": "Security Headers (A05:2021)",
     "info":    "Information Disclosure (A05:2021)",
@@ -368,6 +378,17 @@ def run_scan(args: argparse.Namespace, collect: bool = False):
     netctx       = _install_rate_limit(session, args)
     all_findings = []
     start_time   = time.time()
+    # Phase 25 — whole-scan wall-clock budget: when reached, the remaining phases are
+    # skipped and the report is still written (summary.partial = true). 0 = no limit.
+    time_limit = int(getattr(args, "time_limit", 0) or 0)
+    deadline = (start_time + time_limit) if time_limit > 0 else None
+
+    def _past_deadline() -> bool:
+        return deadline is not None and time.time() >= deadline
+
+    partial = False
+    skipped_modules: list = []
+    module_notes: dict = {}
     started_iso  = _auto_state.now_iso()
     threads      = max(1, min(int(getattr(args, "threads", 4) or 1), MAX_THREADS))
 
@@ -421,6 +442,23 @@ def run_scan(args: argparse.Namespace, collect: bool = False):
                 module_errors[res.name] = res.error
 
     # ── Phase 1: target-level modules (no crawl needed) ──────────────────────
+    # Phase 25 — the AI/LLM module gets a per-module budget (see modules/ai_scanner.py):
+    # it stops at the budget and reports its partial findings + a time-capped note.
+    ai_state: dict = {}
+    ai_budget = float(getattr(args, "ai_time_budget", 300.0) or 0)
+    ai_max_requests = int(getattr(args, "ai_max_requests", 200) or 0)
+
+    def _ai_job(s):
+        scanner = AIScanner(
+            **opts(s),
+            time_budget=(ai_budget if ai_budget > 0 else None),
+            max_requests=(ai_max_requests if ai_max_requests > 0 else None),
+        )
+        findings = scanner.scan()
+        ai_state["time_capped"] = bool(getattr(scanner, "time_capped", False))
+        ai_state["requests"] = int(getattr(scanner, "requests_made", 0))
+        return findings
+
     passive_factories = {
         "headers": lambda s: HeaderAuditor(**opts(s)).scan(),
         "info":    lambda s: InfoDisclosureScanner(**opts(s)).scan(),
@@ -429,7 +467,7 @@ def run_scan(args: argparse.Namespace, collect: bool = False):
         "auth":    lambda s: BrokenAuthScanner(**opts(s)).scan(),
         "ssrf":    lambda s: SSRFScanner(**opts(s), custom_payloads=_ssrf_payloads).scan(),
         "api":     lambda s: APIScanner(**opts(s)).scan(),
-        "ai":      lambda s: AIScanner(**opts(s)).scan(),
+        "ai":      _ai_job,
     }
     phase1 = {m: f for m, f in passive_factories.items() if m in args.modules}
     if phase1:
@@ -437,13 +475,24 @@ def run_scan(args: argparse.Namespace, collect: bool = False):
               f"(threads={threads}){C_RESET}", file=sys.stderr)
         _collect(run_jobs(phase1, session, threads=threads, on_done=_on_done))
 
+    if ai_state.get("time_capped"):
+        note = (f"AI module time-capped after {ai_state.get('requests', 0)} request(s) "
+                "— partial results returned")
+        module_notes["ai"] = [note]
+        print(f"      {C_YELLOW}[!] {note}{C_RESET}", file=sys.stderr)
+
     # ── Phase 2: crawler (feeds SQLi, XSS, BAC, SSRF; crypto reuses its URLs) ──
     forms      = []
     url_params = []
     urls       = []
-    needs_crawl = any(m in args.modules
-                      for m in ("sqli", "xss", "bac", "ssrf", "lfi", "ssti", "xxe",
-                                "nosqli", "ldap", "deser", "xpath"))
+    needs_crawl = any(m in args.modules for m in CRAWL_MODULES)
+    if needs_crawl and _past_deadline():
+        partial = True
+        skipped_modules.extend(m for m in CRAWL_MODULES if m in args.modules)
+        needs_crawl = False
+        print(f"{C_YELLOW}[!] Time limit reached — skipping the crawler and the "
+              f"endpoint-level checks ({', '.join(skipped_modules)}) — partial report"
+              f"{C_RESET}", file=sys.stderr)
     if needs_crawl:
         print(f"{C_CYAN}[2/3] Crawler...{C_RESET}", file=sys.stderr)
         crawler = WebCrawler(
@@ -573,6 +622,12 @@ def run_scan(args: argparse.Namespace, collect: bool = False):
             phase3["ssrf:params"] = _params(SSRFScanner, custom_payloads=_ssrf_payloads)
         if "crypto" in args.modules:
             phase3["crypto:params"] = _params(CryptographicFailuresScanner)
+    if phase3 and _past_deadline():
+        partial = True
+        skipped_modules.extend(name.split(":")[0] for name in phase3)
+        print(f"{C_YELLOW}[!] Time limit reached — skipping endpoint-level checks: "
+              f"{', '.join(phase3)} — partial report{C_RESET}", file=sys.stderr)
+        phase3 = {}
     if phase3:
         print(f"{C_CYAN}[3/3] Endpoint-level checks: {', '.join(phase3)}{C_RESET}",
               file=sys.stderr)
@@ -630,7 +685,12 @@ def run_scan(args: argparse.Namespace, collect: bool = False):
     # (docs/AGENTIC_DESIGN.md §0.2, §0.6, §E). With --agentic off nothing here
     # runs and the report stays byte-identical to v2.1.3.
     agentic_result = None
-    if getattr(args, "agentic", False):
+    if getattr(args, "agentic", False) and _past_deadline():
+        partial = True
+        skipped_modules.append("agentic")
+        print(f"{C_YELLOW}[!] Time limit reached — skipping the agentic plane — "
+              f"partial report{C_RESET}", file=sys.stderr)
+    elif getattr(args, "agentic", False):
         agentic_result = _run_agentic_plane(
             args, all_findings, session,
             rate_limiter=netctx[0] if netctx is not None else None)
@@ -674,6 +734,13 @@ def run_scan(args: argparse.Namespace, collect: bool = False):
     summary["module_stats"]  = module_stats
     summary["module_errors"] = module_errors
     summary["raw_findings"]  = raw_count
+    if module_notes:                     # Phase 25 — e.g. the AI module stopped at budget
+        summary["module_notes"] = module_notes
+    if partial:                          # Phase 25 — the report is partial, not failed
+        _mark_partial(summary, time_limit, skipped_modules)
+        print(f"  {C_YELLOW}Partial report : time limit {time_limit}s reached — skipped "
+              f"{', '.join(dict.fromkeys(skipped_modules)) or 'none'}{C_RESET}",
+              file=sys.stderr)
 
     # Delta vs the previous completed run for this profile+target (Phase 7).
     # Uses only the stored previous findings — no extra target requests.
@@ -929,10 +996,32 @@ def _config_number(cfg, key: str, default, cast, minimum):
     return value
 
 
-def enabled_modules(cfg=None) -> list:
-    """Modules that ``--modules all`` runs: every one not switched off in config.yaml."""
+def enabled_modules(cfg=None, *, include_opt_in: bool = False) -> list:
+    """Modules that ``--modules all`` runs: every one not switched off in config.yaml.
+
+    Phase 25: the slow AI/LLM module is opt-in for full-site scans — it is excluded from
+    ``all`` unless *include_opt_in* is True (``--modules all,ai``); naming it explicitly
+    (``--modules ai,sqli``) still runs it.
+    """
     cfg = cfg if cfg is not None else load_config()
-    return [m for m in ALL_MODULES if cfg.get(f"modules.{m}", True) is not False]
+    return [m for m in ALL_MODULES
+            if cfg.get(f"modules.{m}", True) is not False
+            and (include_opt_in or m not in OPT_IN_MODULES)]
+
+
+def _mark_partial(summary: dict, time_limit: int, skipped_modules: list) -> None:
+    """Phase 25 — annotate *summary* for a time-limited (partial) scan.
+
+    The findings gathered so far stay in the report; consumers (the console) read
+    ``summary.partial`` to record the scan as ``partial`` instead of a hard failure.
+    """
+    skipped = list(dict.fromkeys(skipped_modules))
+    summary["partial"] = True
+    summary["time_limit_seconds"] = int(time_limit or 0)
+    summary["partial_reason"] = ("time limit reached — partial results (skipped: "
+                                 + (", ".join(skipped) or "none") + ")")
+    if skipped:
+        summary["skipped_modules"] = skipped
 
 
 def _valid_module_names(agentic: bool = False) -> list:
@@ -999,8 +1088,23 @@ Examples:
                         help="Target URL (required unless --automation is used)")
     parser.add_argument("--modules", default="all",
                         help=(f"Comma-separated modules. Options: {','.join(ALL_MODULES)}. "
-                              "'all' (default) runs every module enabled in config.yaml; "
+                              "'all' (default) runs every module enabled in config.yaml "
+                              "except the opt-in 'ai' module; 'all,ai' adds it; "
                               "a module named here runs even if disabled there."))
+    parser.add_argument("--ai-time-budget", type=float, default=300.0,
+                        dest="ai_time_budget", metavar="SECONDS",
+                        help="Per-module wall-clock budget for the AI/LLM module (default: "
+                             "%(default)s; 0 = no cap). At the budget the module stops and "
+                             "returns its partial results with a time-capped note.")
+    parser.add_argument("--ai-max-requests", type=int, default=200,
+                        dest="ai_max_requests", metavar="N",
+                        help="Per-module request cap for the AI/LLM module (default: "
+                             "%(default)s; 0 = no cap).")
+    parser.add_argument("--time-limit", type=int, default=0, dest="time_limit",
+                        metavar="SECONDS",
+                        help="Whole-scan wall-clock budget (default 0 = off). When reached, "
+                             "the remaining phases are skipped and the report is written as "
+                             "PARTIAL (summary.partial = true) with the findings gathered.")
     parser.add_argument("--depth", type=int, default=depth,
                         help="Crawler depth (default: %(default)s)")
     parser.add_argument("--max-pages", type=int, default=max_pages, dest="max_pages",
@@ -1616,8 +1720,20 @@ def main() -> int:
     if not args.url:
         parser.error("--url is required (unless --automation is used)")
 
-    if args.modules.lower() == "all":
-        args.modules = enabled_modules()
+    raw_modules = str(args.modules or "").strip().lower()
+    if raw_modules == "all" or raw_modules.startswith("all,"):
+        # Phase 25 — 'all' = every enabled module except the opt-in AI/LLM module;
+        # 'all,ai' adds it back (any name after 'all,' is forced in even if config disables it).
+        extra = [m.strip() for m in raw_modules.split(",")[1:] if m.strip()]
+        unknown = [m for m in extra if m not in ALL_MODULES]
+        if unknown:
+            log.error("unknown module(s): %s", ", ".join(unknown))
+            return 2
+        chosen = enabled_modules(include_opt_in=bool(extra))
+        for name in extra:
+            if name not in chosen:
+                chosen.append(name)
+        args.modules = chosen
         if not args.modules:
             log.error("Every module is disabled in config.yaml")
             return 2
